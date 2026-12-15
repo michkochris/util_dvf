@@ -1,4 +1,4 @@
-# ******************************************************************************
+﻿# ******************************************************************************
 # * Filename:    Makefile
 # * Author:      <michkochris@gmail.com>
 # * Date:        2026-03-04
@@ -28,7 +28,7 @@ ETCDIR   ?= /etc
 SQLITE3_AVAILABLE := $(shell pkg-config --exists sqlite3 2>/dev/null && echo 1 || (echo "int main(){}" | $(CC) -x c - -lsqlite3 -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0))
 
 BASE_CFLAGS = -std=c89 -Wall -Wextra -Wpedantic -O3 -DNDEBUG -fno-semantic-interposition \
-              -D_GNU_SOURCE -D_XOPEN_SOURCE=700 -I.
+              -D_GNU_SOURCE -D_XOPEN_SOURCE=700 -DUTIL_DVF_STANDALONE_BUILD -I.
 
 LIBS = -pthread
 ifeq ($(SQLITE3_AVAILABLE),1)
