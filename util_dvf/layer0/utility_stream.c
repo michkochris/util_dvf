@@ -728,8 +728,8 @@ long utility_line_sink_write(const void *buf, size_t len, void *ctx) {
     }
     if (buf == NULL && len == 0) {
         s->flushed = 1;
-        if (s->len > 0) {
-            if (s->buf[s->len - 1] == '\r') {
+        if (s->len > 0 || s->truncating) {
+            if (!s->truncating && s->len > 0 && s->buf[s->len - 1] == '\r') {
                 s->len--;
             }
             s->buf[s->len] = '\0';
@@ -738,6 +738,7 @@ long utility_line_sink_write(const void *buf, size_t len, void *ctx) {
                 return (long)UTILITY_ERROR;
             }
             s->len = 0;
+            s->truncating = 0;
         }
         if (s->cb && s->cb(NULL, 0, s->cb_ctx) != 0) {
             s->aborted = 1;
@@ -752,7 +753,7 @@ long utility_line_sink_write(const void *buf, size_t len, void *ctx) {
     for (i = 0; i < len; i++) {
         unsigned char c = p[i];
         if (c == '\n') {
-            if (s->len > 0 && s->buf[s->len - 1] == '\r') {
+            if (!s->truncating && s->len > 0 && s->buf[s->len - 1] == '\r') {
                 s->len--;
             }
             s->buf[s->len] = '\0';
@@ -761,12 +762,13 @@ long utility_line_sink_write(const void *buf, size_t len, void *ctx) {
                 return (long)UTILITY_ERROR;
             }
             s->len = 0;
-        } else {
+            s->truncating = 0;
+        } else if (!s->truncating) {
             if (s->len + 1 >= sizeof(s->buf)) {
-                s->aborted = 1;
-                return (long)UTILITY_ERROR_BUFFER_OVERFLOW;
+                s->truncating = 1;
+            } else {
+                s->buf[s->len++] = (char)c;
             }
-            s->buf[s->len++] = (char)c;
         }
     }
     return (long)len;

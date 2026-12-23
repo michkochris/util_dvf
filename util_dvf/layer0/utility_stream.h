@@ -141,6 +141,7 @@ typedef struct {
     size_t             len;
     int                flushed;
     int                aborted;
+    int                truncating;
 } utility_line_sink_t;
 
 void utility_line_sink_init(utility_line_sink_t *s, utility_line_cb_fn cb, void *cb_ctx);

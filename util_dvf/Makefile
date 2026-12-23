@@ -1,9 +1,9 @@
-﻿# ******************************************************************************
+# ******************************************************************************
 # * Filename:    Makefile
 # * Author:      <michkochris@gmail.com>
 # * Date:        2026-03-04
 # * Description: Vamped Dandified Yum (util_dvf) — C89 Low-Level RPM Package Engine
-# *              Staged in _install/ (_install/bin/, _install/lib/, _install/include/)
+# *              Staged with Layer 0 arch-utils bedrock under layer0/
 # * LICENSE:     GPLv3
 # ******************************************************************************/
 
@@ -20,15 +20,15 @@ C_GREEN   = \033[1;32m
 
 # --- COMPILER & FLAGS ---
 CC       ?= gcc
-AR       ?= ar
+AR       = llvm-ar
 PREFIX   ?= /usr/local
 DESTDIR  ?=
 ETCDIR   ?= /etc
 
 SQLITE3_AVAILABLE := $(shell pkg-config --exists sqlite3 2>/dev/null && echo 1 || (echo "int main(){}" | $(CC) -x c - -lsqlite3 -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0))
 
-BASE_CFLAGS = -std=c89 -Wall -Wextra -Wpedantic -O3 -DNDEBUG -fno-semantic-interposition \
-              -D_GNU_SOURCE -D_XOPEN_SOURCE=700 -DUTIL_DVF_STANDALONE_BUILD -I.
+BASE_CFLAGS = -std=c89 -Wall -Wextra -Wpedantic -Werror -Wno-stringop-truncation -O2 -DNDEBUG -fno-semantic-interposition \
+              -D_GNU_SOURCE -D_XOPEN_SOURCE=700 -DUTIL_DVF_STANDALONE_BUILD -I. -Ilayer0
 
 LIBS = -pthread
 ifeq ($(SQLITE3_AVAILABLE),1)
@@ -46,12 +46,17 @@ LIB_DIR     = $(INSTALL_DIR)/lib
 INC_DIR     = $(INSTALL_DIR)/include
 
 # --- SOURCES & OBJECTS ---
-C_SOURCES = util_dvf_cli.c util_dvf_config.c util_dvf_auto.c util_dvf_fsm.c util_dvf_db.c util_dvf_rpm.c
+LAYER0_SOURCES = $(filter-out layer0/utility_md5sums.c, $(wildcard layer0/*.c))
+LAYER0_OBJS    = $(LAYER0_SOURCES:.c=.l0.o)
 
-LIB_OBJS  = $(C_SOURCES:.c=.pic.o)
-STD_OBJS  = $(C_SOURCES:.c=.o)
+DVF_SOURCES    = util_dvf_cli.c util_dvf_config.c util_dvf_auto.c util_dvf_fsm.c util_dvf_db.c util_dvf_rpm.c
+DVF_STD_OBJS   = $(DVF_SOURCES:.c=.o)
+DVF_PIC_OBJS   = $(DVF_SOURCES:.c=.pic.o)
 
-APPLETS   = dvf vamp yum dnf rpm
+ALL_STD_OBJS   = $(DVF_STD_OBJS) $(LAYER0_OBJS)
+ALL_PIC_OBJS   = $(DVF_PIC_OBJS) $(LAYER0_OBJS)
+
+APPLETS        = dvf vamp yum dnf rpm
 
 # --- MASTER VAMPIRIC TARGETS ---
 .DEFAULT_GOAL := all
@@ -60,33 +65,36 @@ APPLETS   = dvf vamp yum dnf rpm
 all: shared static util_dvf applets
 	@printf "$(C_BLOOD)$(C_BOLD)==> 🦇 [Vamped Dandified Yum] All RPM engine components, libraries & symlinks staged in $(INSTALL_DIR)/!$(C_RESET)\n"
 
+layer0/%.l0.o: layer0/%.c
+	@printf "$(C_SHADOW)  CC  [VAMP-L0]  $<$(C_RESET)\n"
+	@$(CC) $(CFLAGS) $(SO_FLAGS) -c $< -o $@
+
 %.pic.o: %.c
-	@printf "$(C_CRIMSON)  CC  [VAMP-PIC] $<$(C_RESET)\n"
 	@$(CC) $(CFLAGS) $(SO_FLAGS) -c $< -o $@
 
 %.o: %.c
 	@printf "$(C_GOTHIC)  CC  [VAMP-STD] $<$(C_RESET)\n"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
-$(LIB_DIR)/libutil_dvf.a: $(LIB_OBJS)
+$(LIB_DIR)/libutil_dvf.a: $(ALL_STD_OBJS)
 	@mkdir -p $(LIB_DIR)
-	@printf "$(C_BLOOD)$(C_BOLD)==> [Vampire Forge] Creating static RPM engine library ($(LIB_DIR)/libutil_dvf.a)...$(C_RESET)\n"
-	@$(AR) rcs $@ $(LIB_OBJS)
+	@printf "$(C_BLOOD)$(C_BOLD)==> [Vampire Forge] Creating static RPM engine library ($@)...$(C_RESET)\n"
+	@$(AR) rcs $@ $(ALL_STD_OBJS)
 
-$(LIB_DIR)/libutil_dvf.so: $(LIB_OBJS)
+$(LIB_DIR)/libutil_dvf.so: $(ALL_PIC_OBJS)
 	@mkdir -p $(LIB_DIR)
-	@printf "$(C_BLOOD)$(C_BOLD)==> [Vampire Forge] Linking shared C89 RPM engine library ($(LIB_DIR)/libutil_dvf.so)...$(C_RESET)\n"
-	@$(CC) -shared -Wl,-soname,libutil_dvf.so.1 $(LIB_OBJS) -o $@ $(LIBS)
+	@printf "$(C_BLOOD)$(C_BOLD)==> [Vampire Forge] Linking shared C89 RPM engine library ($@)...$(C_RESET)\n"
+	@$(CC) -shared -Wl,-soname,libutil_dvf.so.1 $(ALL_PIC_OBJS) -o $@ $(LIBS)
 
 static: $(LIB_DIR)/libutil_dvf.a
 shared: $(LIB_DIR)/libutil_dvf.so
 libutil_dvf: static shared
 util-dvf: util_dvf
 
-$(BIN_DIR)/util_dvf: $(STD_OBJS) $(LIB_DIR)/libutil_dvf.a
+$(BIN_DIR)/util_dvf: $(DVF_STD_OBJS) $(LIB_DIR)/libutil_dvf.a
 	@mkdir -p $(BIN_DIR) $(INC_DIR)
-	@printf "$(C_BLOOD)$(C_BOLD)==> [Vampire Forge] Linking standalone util_dvf CLI binary ($(BIN_DIR)/util_dvf)...$(C_RESET)\n"
-	@$(CC) $(CFLAGS) $(STD_OBJS) $(LIB_DIR)/libutil_dvf.a $(LIBS) -o $@
+	@printf "$(C_BLOOD)$(C_BOLD)==> [Vampire Forge] Linking standalone util_dvf CLI binary ($@)...$(C_RESET)\n"
+	@$(CC) $(CFLAGS) $(DVF_STD_OBJS) $(LIB_DIR)/libutil_dvf.a $(LIBS) -o $@
 	@cp -f util_dvf_*.h $(INC_DIR)/ 2>/dev/null || true
 
 util_dvf: $(BIN_DIR)/util_dvf
@@ -99,7 +107,7 @@ applets: $(BIN_DIR)/util_dvf
 
 clean:
 	@printf "$(C_BLOOD)==> Purging vampiric object files, libraries, and staged artifacts in $(INSTALL_DIR)/...$(C_RESET)\n"
-	@rm -rf *.o *.pic.o *.d libutil_dvf.a libutil_dvf.so util_dvf bin $(INSTALL_DIR)
+	@rm -rf *.o *.pic.o layer0/*.l0.o *.d libutil_dvf.a libutil_dvf.so util_dvf bin $(INSTALL_DIR)
 
 clean-all: clean
 

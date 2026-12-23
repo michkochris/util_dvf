@@ -1,14 +1,16 @@
 /******************************************************************************
 - Filename:    utility_tri_pkg_deb.c
 - Author:      <michkochris@gmail.com>
-- Date:        2026-12-19
+- Date:        2026-12-22
 - Description: Layer 0 Priority 1 Debian Backend:
                - Streaming Release + Packages stanza indexer -> pkginfo.bin &
                  autocomplete.bin (O(1) line framing via utility_stream)
                - Distro-blind .deb job batch resolver
                - 4-Gate Zero-Disk-Touch Primitive Unpack (Live-Root Latch ->
                  Arch Check -> SHA-256 -> Pre-Write In-Memory ELF e_machine &
-                 Boundary Audit -> Jailed utility_exomatter Commit)
+                 Boundary Audit -> Jailed utility_exomatter Commit -> FHS/ld
+                 Reconciliation -> installed_pkg.bin + installed_autocomplete.bin)
+               - LIFO Manifest Uninstall (deb_remove_primitive)
 - LICENSE:     GPLv3
  ******************************************************************************/
 
@@ -21,6 +23,7 @@
 #include "utility_exomatter.h"
 #include "utility_rawmatter.h"
 #include <ctype.h>
+#include <time.h>
 
 static void deb_copy_field(char *dst, size_t dst_sz, const char *src) {
     size_t len;
@@ -392,18 +395,74 @@ static utility_error_t deb_build_download_jobs(
  * Gate 4A: ZERO-DISK-TOUCH Pre-Write In-Memory .deb Stream Audit
  * Inspects control Architecture:, every path/symlink boundary, and the first
  * 64 bytes of every regular file for ELF e_machine BEFORE creating any file!
+ * Also records extracted file entries so Gate 4B can emit files.list for LIFO
+ * uninstall without re-scanning the archive.
  * ========================================================================== */
 
 typedef struct {
-    const char      *expected_arch;
-    const char      *target_root;
-    int              saw_debian_binary;
-    int              saw_control;
-    int              saw_data;
-    char             pkg_name[UTILITY_PKG_NAME_MAX];
-    char             ctrl_arch[UTILITY_PKG_ARCH_MAX];
-    utility_error_t  audit_err;
+    char *path;
+    int   is_dir;
+} deb_manifest_entry_t;
+
+typedef struct {
+    const char           *expected_arch;
+    const char           *target_root;
+    int                   saw_debian_binary;
+    int                   saw_control;
+    int                   saw_data;
+    char                  pkg_name[UTILITY_PKG_NAME_MAX];
+    char                  pkg_version[UTILITY_PKG_VER_MAX];
+    char                  ctrl_arch[UTILITY_PKG_ARCH_MAX];
+    deb_manifest_entry_t *manifest;
+    size_t                manifest_count;
+    size_t                manifest_cap;
+    utility_error_t       audit_err;
 } deb_prewrite_audit_ctx_t;
+
+static void deb_audit_free_manifest(deb_prewrite_audit_ctx_t *actx) {
+    size_t i;
+    if (!actx || !actx->manifest) return;
+    for (i = 0; i < actx->manifest_count; i++) {
+        free(actx->manifest[i].path);
+    }
+    free(actx->manifest);
+    actx->manifest = NULL;
+    actx->manifest_count = 0;
+    actx->manifest_cap = 0;
+}
+
+static int deb_audit_record_entry(deb_prewrite_audit_ctx_t *actx, const char *path, int is_dir) {
+    const char *p = path;
+    size_t len;
+    char *dup;
+
+    if (!actx || !path) return 0;
+    while (p[0] == '.' && p[1] == '/') p += 2;
+    while (*p == '/') p++;
+    len = strlen(p);
+    while (len > 0 && p[len - 1] == '/') len--;
+    if (len == 0) {
+        return 0;
+    }
+
+    if (actx->manifest_count == actx->manifest_cap) {
+        size_t ncap = (actx->manifest_cap == 0) ? 32 : (actx->manifest_cap * 2);
+        deb_manifest_entry_t *nm = (deb_manifest_entry_t *)realloc(
+            actx->manifest, ncap * sizeof(deb_manifest_entry_t)
+        );
+        if (!nm) return -1;
+        actx->manifest = nm;
+        actx->manifest_cap = ncap;
+    }
+    dup = (char *)malloc(len + 1U);
+    if (!dup) return -1;
+    memcpy(dup, p, len);
+    dup[len] = '\0';
+    actx->manifest[actx->manifest_count].path = dup;
+    actx->manifest[actx->manifest_count].is_dir = is_dir;
+    actx->manifest_count++;
+    return 0;
+}
 
 static int deb_path_is_jailed(const char *path, const char *linkname) {
     if (!path) {
@@ -453,6 +512,8 @@ static void deb_parse_control_fields(deb_prewrite_audit_ctx_t *actx, const char 
 
         if (llen >= 8 && strncmp(line, "Package:", 8) == 0) {
             deb_copy_field(actx->pkg_name, sizeof(actx->pkg_name), line + 8);
+        } else if (llen >= 8 && strncmp(line, "Version:", 8) == 0) {
+            deb_copy_field(actx->pkg_version, sizeof(actx->pkg_version), line + 8);
         } else if (llen >= 13 && strncmp(line, "Architecture:", 13) == 0) {
             deb_copy_field(actx->ctrl_arch, sizeof(actx->ctrl_arch), line + 13);
         }
@@ -523,6 +584,12 @@ static utility_matter_status_t audit_data_tar_cb(
     if (!deb_path_is_jailed(entry->path, entry->linkname)) {
         actx->audit_err = UTILITY_ERROR_INVALID_INPUT;
         return UTILITY_MATTER_ERR_BOUNDARY;
+    }
+
+    /* Record manifest entry for LIFO uninstall tracking */
+    if (deb_audit_record_entry(actx, entry->path, (entry->type == UTILITY_ENTRY_DIR) ? 1 : 0) != 0) {
+        actx->audit_err = UTILITY_ERROR_MEMORY_ALLOCATION;
+        return UTILITY_MATTER_ERR_NOMEM;
     }
 
     /* Inspect first 64 bytes of every regular file in stack buffer for ELF e_machine */
@@ -630,6 +697,7 @@ static utility_error_t deb_install_primitive(
     utility_matter_status_t mst;
     utility_deb_extract_opts_t eopts;
     char ctrl_dir[UTILITY_CFG_PATH_MAX];
+    char manifest_path[UTILITY_CFG_PATH_MAX];
 
     if (!cfg || !pkg_path) {
         return UTILITY_ERROR_NULL_POINTER;
@@ -677,23 +745,29 @@ static utility_error_t deb_install_primitive(
     utility_rawmatter_close(&in_s);
 
     if (actx.audit_err != UTILITY_SUCCESS) {
-        return actx.audit_err;
+        rc = actx.audit_err;
+        deb_audit_free_manifest(&actx);
+        return rc;
     }
     if (mst != UTILITY_MATTER_OK || !actx.saw_debian_binary || !actx.saw_control || !actx.saw_data) {
+        deb_audit_free_manifest(&actx);
         return UTILITY_ERR_PROTOCOL;
     }
 
     /* GATE 4B: 100% Verified -> Jailed Extraction into target_root + installed/<pkg> */
     rc = utility_tri_cfg_resolve_paths(cfg, UTILITY_DISTRO_DEBIAN, &paths);
     if (rc != UTILITY_SUCCESS) {
+        deb_audit_free_manifest(&actx);
         return rc;
     }
     rc = utility_tri_pkg_mkdir_p(cfg->target_root, 0755);
     if (rc != UTILITY_SUCCESS) {
+        deb_audit_free_manifest(&actx);
         return rc;
     }
 
     ctrl_dir[0] = '\0';
+    manifest_path[0] = '\0';
     if (actx.pkg_name[0] != '\0' && strstr(actx.pkg_name, "..") == NULL &&
         strchr(actx.pkg_name, '/') == NULL) {
         size_t cpos = 0;
@@ -715,11 +789,20 @@ static utility_error_t deb_install_primitive(
 
     mst = utility_exomatter_extract_deb(pkg_path, &eopts);
     if (mst != UTILITY_MATTER_OK) {
+        deb_audit_free_manifest(&actx);
         return UTILITY_ERROR;
     }
 
+    /* Reconcile FHS & dynamic linker symlinks inside sysroot (non-fatal if no ld present) */
+    (void)utility_tri_pkg_reconcile_fhs_ld(cfg->target_root, eff_arch);
+
     if (ctrl_dir[0] != '\0') {
         utility_deb_extract_opts_t ctrl_opts;
+        size_t mpos = 0;
+        FILE *mfp;
+        size_t i;
+        utility_installed_record_t irec;
+
         memset(&ctrl_opts, 0, sizeof(ctrl_opts));
         ctrl_opts.sysroot = paths.installed_dir;
         ctrl_opts.control_out_dir = ctrl_dir;
@@ -729,10 +812,211 @@ static utility_error_t deb_install_primitive(
 
         mst = utility_exomatter_extract_deb(pkg_path, &ctrl_opts);
         if (mst != UTILITY_MATTER_OK) {
+            deb_audit_free_manifest(&actx);
             return UTILITY_ERROR;
         }
+
+        /* Emit files.list manifest for LIFO uninstall */
+        if (deb_append_str(manifest_path, sizeof(manifest_path), &mpos, ctrl_dir) == 0 &&
+            deb_append_str(manifest_path, sizeof(manifest_path), &mpos, "/files.list") == 0) {
+            mfp = fopen(manifest_path, "w");
+            if (mfp) {
+                for (i = 0; i < actx.manifest_count; i++) {
+                    fprintf(mfp, "%c %s\n",
+                            actx.manifest[i].is_dir ? 'D' : 'F',
+                            actx.manifest[i].path);
+                }
+                fclose(mfp);
+            }
+        }
+
+        /* Record package into binary-neutral installed_pkg.bin & installed_autocomplete.bin */
+        memset(&irec, 0, sizeof(irec));
+        deb_copy_field(irec.name, sizeof(irec.name), actx.pkg_name);
+        deb_copy_field(irec.version, sizeof(irec.version),
+                       actx.pkg_version[0] ? actx.pkg_version : "0");
+        deb_copy_field(irec.arch, sizeof(irec.arch),
+                       actx.ctrl_arch[0] ? actx.ctrl_arch : eff_arch);
+        deb_copy_field(irec.manifest, sizeof(irec.manifest), manifest_path);
+        irec.install_time = (uint64_t)time(NULL);
+        irec.file_count = (uint32_t)actx.manifest_count;
+        irec.flags = 0U;
+
+        rc = utility_tri_pkg_record_installed(&paths, &irec);
+        deb_audit_free_manifest(&actx);
+        return rc;
     }
+
+    deb_audit_free_manifest(&actx);
     return UTILITY_SUCCESS;
+}
+
+/* ============================================================================
+ * LIFO Manifest Uninstall Primitive (deb_remove_primitive)
+ * ========================================================================== */
+
+static utility_error_t deb_remove_primitive(
+    const utility_tri_cfg_t *cfg,
+    const char *pkg_name
+) {
+    int is_live_root = 0;
+    utility_repo_paths_t paths;
+    utility_installed_record_t irec;
+    char ctrl_dir[UTILITY_CFG_PATH_MAX];
+    char manifest_path[UTILITY_CFG_PATH_MAX];
+    char line[UTILITY_CFG_PATH_MAX + 16];
+    char **file_entries = NULL;
+    char **dir_entries = NULL;
+    size_t file_count = 0;
+    size_t dir_count = 0;
+    size_t file_cap = 0;
+    size_t dir_cap = 0;
+    size_t i;
+    FILE *fp;
+    utility_error_t rc;
+
+    if (!cfg || !pkg_name || pkg_name[0] == '\0') {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    if (strchr(pkg_name, '/') != NULL || strstr(pkg_name, "..") != NULL) {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+
+    /* GATE 1: Hard Live-Root "/" Double-Latch */
+    rc = utility_tri_cfg_check_live_root(cfg, &is_live_root);
+    if (rc != UTILITY_SUCCESS) {
+        return rc;
+    }
+
+    rc = utility_tri_cfg_resolve_paths(cfg, UTILITY_DISTRO_DEBIAN, &paths);
+    if (rc != UTILITY_SUCCESS) {
+        return rc;
+    }
+
+    /* Verify package is recorded in installed_pkg.bin */
+    rc = utility_installed_pkg_lookup(paths.installed_pkg_bin, pkg_name, &irec);
+    if (rc != UTILITY_SUCCESS) {
+        return rc;
+    }
+
+    {
+        size_t pos = 0;
+        ctrl_dir[0] = '\0';
+        if (deb_append_str(ctrl_dir, sizeof(ctrl_dir), &pos, paths.installed_dir) != 0 ||
+            deb_append_str(ctrl_dir, sizeof(ctrl_dir), &pos, "/") != 0 ||
+            deb_append_str(ctrl_dir, sizeof(ctrl_dir), &pos, pkg_name) != 0) {
+            return UTILITY_ERROR_BUFFER_OVERFLOW;
+        }
+        pos = 0;
+        manifest_path[0] = '\0';
+        if (deb_append_str(manifest_path, sizeof(manifest_path), &pos, ctrl_dir) != 0 ||
+            deb_append_str(manifest_path, sizeof(manifest_path), &pos, "/files.list") != 0) {
+            return UTILITY_ERROR_BUFFER_OVERFLOW;
+        }
+    }
+
+    fp = fopen(manifest_path, "r");
+    if (fp) {
+        while (fgets(line, (int)sizeof(line), fp) != NULL) {
+            size_t len = strlen(line);
+            int is_dir;
+            const char *rel;
+            char *dup;
+
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+                line[--len] = '\0';
+            }
+            if (len < 3 || (line[0] != 'F' && line[0] != 'D') || line[1] != ' ') {
+                continue;
+            }
+            is_dir = (line[0] == 'D') ? 1 : 0;
+            rel = line + 2;
+            if (!deb_path_is_jailed(rel, NULL) || rel[0] == '/') {
+                continue;
+            }
+            dup = (char *)malloc(strlen(rel) + 1U);
+            if (!dup) {
+                continue;
+            }
+            strcpy(dup, rel);
+            if (is_dir) {
+                if (dir_count == dir_cap) {
+                    size_t ncap = (dir_cap == 0) ? 16 : (dir_cap * 2);
+                    char **nd = (char **)realloc(dir_entries, ncap * sizeof(char *));
+                    if (!nd) {
+                        free(dup);
+                        continue;
+                    }
+                    dir_entries = nd;
+                    dir_cap = ncap;
+                }
+                dir_entries[dir_count++] = dup;
+            } else {
+                if (file_count == file_cap) {
+                    size_t ncap = (file_cap == 0) ? 32 : (file_cap * 2);
+                    char **nf = (char **)realloc(file_entries, ncap * sizeof(char *));
+                    if (!nf) {
+                        free(dup);
+                        continue;
+                    }
+                    file_entries = nf;
+                    file_cap = ncap;
+                }
+                file_entries[file_count++] = dup;
+            }
+        }
+        fclose(fp);
+    }
+
+    /* LIFO unlink regular files & symlinks first */
+    for (i = file_count; i > 0; i--) {
+        char full[UTILITY_CFG_PATH_MAX];
+        size_t pos = 0;
+        full[0] = '\0';
+        if (deb_append_str(full, sizeof(full), &pos, cfg->target_root) == 0) {
+            if (pos > 0 && full[pos - 1] != '/') {
+                (void)deb_append_str(full, sizeof(full), &pos, "/");
+            }
+            if (deb_append_str(full, sizeof(full), &pos, file_entries[i - 1]) == 0) {
+                (void)unlink(full);
+            }
+        }
+        free(file_entries[i - 1]);
+    }
+    free(file_entries);
+
+    /* LIFO rmdir directories (empty dirs only; shared FHS dirs remain intact) */
+    for (i = dir_count; i > 0; i--) {
+        char full[UTILITY_CFG_PATH_MAX];
+        size_t pos = 0;
+        full[0] = '\0';
+        if (deb_append_str(full, sizeof(full), &pos, cfg->target_root) == 0) {
+            if (pos > 0 && full[pos - 1] != '/') {
+                (void)deb_append_str(full, sizeof(full), &pos, "/");
+            }
+            if (deb_append_str(full, sizeof(full), &pos, dir_entries[i - 1]) == 0) {
+                (void)rmdir(full);
+            }
+        }
+        free(dir_entries[i - 1]);
+    }
+    free(dir_entries);
+
+    /* Clean up package control metadata directory */
+    (void)unlink(manifest_path);
+    {
+        char ctrl_file[UTILITY_CFG_PATH_MAX];
+        size_t pos = 0;
+        ctrl_file[0] = '\0';
+        if (deb_append_str(ctrl_file, sizeof(ctrl_file), &pos, ctrl_dir) == 0 &&
+            deb_append_str(ctrl_file, sizeof(ctrl_file), &pos, "/control") == 0) {
+            (void)unlink(ctrl_file);
+        }
+    }
+    (void)rmdir(ctrl_dir);
+
+    /* Remove from binary-neutral installed_pkg.bin & installed_autocomplete.bin */
+    return utility_tri_pkg_remove_installed(&paths, pkg_name);
 }
 
 const utility_tri_repo_ops_t g_utility_tri_deb_ops = {
@@ -741,7 +1025,8 @@ const utility_tri_repo_ops_t g_utility_tri_deb_ops = {
     deb_sync_index,
     deb_index_from_file,
     deb_build_download_jobs,
-    deb_install_primitive
+    deb_install_primitive,
+    deb_remove_primitive
 };
 
 /* --- Preserved Legacy Debian Helpers (pure C89, zero external logging) --- */
@@ -767,6 +1052,7 @@ utility_error_t utility_tri_pkg_deb_inspect(const char *filepath) {
     utility_rawmatter_init_fd_stream(&in_s, &fd_ctx, fd, 1, 0);
     mst = utility_darkmatter_iterate(&in_s, audit_deb_member_cb, &actx);
     utility_rawmatter_close(&in_s);
+    deb_audit_free_manifest(&actx);
     if (mst != UTILITY_MATTER_OK && actx.audit_err != UTILITY_ERR_ARCH_MISMATCH) {
         return UTILITY_ERROR;
     }

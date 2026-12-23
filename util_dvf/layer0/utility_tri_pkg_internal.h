@@ -1,8 +1,9 @@
 /******************************************************************************
 - Filename:    utility_tri_pkg_internal.h
 - Author:      <michkochris@gmail.com>
-- Date:        2026-12-19
-- Description: Tri-Distro Engine Internal VTables, Binary DB Writers, and Sink API
+- Date:        2026-12-22
+- Description: Tri-Distro Engine Internal VTables, Binary-Neutral DB Writers,
+               and Sink API
 - LICENSE:     GPLv3
  ******************************************************************************/
 
@@ -21,11 +22,22 @@ utility_error_t utility_tri_pkg_sink(const char *dest_dir, const char *file_path
 /* Shared mkdir -p helper (pure POSIX C89, zero external utilities) */
 utility_error_t utility_tri_pkg_mkdir_p(const char *dir_path, mode_t mode);
 
-/* Shared atomic binary store writers (sorts records, writes .tmp + rename) */
+/* Shared atomic binary-neutral LE repo store writers (pkginfo.bin + autocomplete.bin) */
 utility_error_t utility_tri_pkg_write_binary_stores(
     const utility_repo_paths_t *paths,
     utility_pkg_record_t *records,
     size_t count
+);
+
+/* Atomic installed package binary-neutral LE store upsert & delete */
+utility_error_t utility_tri_pkg_record_installed(
+    const utility_repo_paths_t *paths,
+    const utility_installed_record_t *record
+);
+
+utility_error_t utility_tri_pkg_remove_installed(
+    const utility_repo_paths_t *paths,
+    const char *pkg_name
 );
 
 /* Normalize architecture alias (x86_64 -> amd64, aarch64 -> arm64, etc.) */
