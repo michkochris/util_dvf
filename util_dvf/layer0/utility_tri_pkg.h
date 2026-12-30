@@ -82,9 +82,11 @@ typedef struct {
     const char        *bar_empty_glyph;
     const char        *arrow_glyph;
     int                bar_width;
+    const char        *color_gold;
+    const char        *color_silver;
 } utility_ui_theme_t;
 
-/* Populate default Layer 0 white-hat theme (light blue / cyan / white, ZERO runes) */
+/* Populate default Layer 0 white-hat theme (blue/cyan/white/gold/silver, ZERO runes) */
 void utility_ui_theme_arch_utils(utility_ui_theme_t *out_theme);
 
 /* Format a single progress bar line into out_buf (pure helper for CLI and tests) */
@@ -210,11 +212,57 @@ typedef struct {
 /* Retrieve uniform distro backend ops (DEBIAN active, FEDORA/ARCH cleanly stubbed) */
 const utility_tri_repo_ops_t *utility_tri_pkg_get_ops(utility_distro_id_t distro);
 
-/* Unified tri-distro version comparator (returns <0, 0, >0) */
+/* Maximum bounded input length accepted by tri-distro version comparators */
+#define UTILITY_PKG_VER_MAX_INPUT ((size_t)4096U)
+
+/* Clear distro selector aliases mapped directly to utility_distro_id_t */
+typedef utility_distro_id_t utility_pkg_distro_t;
+#define DEB_PKG  UTILITY_DISTRO_DEBIAN
+#define RPM_PKG  UTILITY_DISTRO_FEDORA
+#define ARCH_PKG UTILITY_DISTRO_ARCH
+
+/*
+ * Hardened status-returning tri-distro version comparator (zero heap, pure ASCII):
+ *   - Enforces NULL checks (UTILITY_ERROR_NULL_POINTER)
+ *   - Enforces bounded input length <= UTILITY_PKG_VER_MAX_INPUT (UTILITY_ERROR_SIZE_LIMIT)
+ *   - Enforces strict epoch syntax & 64-bit overflow checks (UTILITY_ERROR_INVALID_INPUT / UTILITY_ERR_SEC_OVERFLOW)
+ *   - Fails closed on unknown distro ID (UTILITY_ERROR_INVALID_INPUT)
+ *   - Writes normalized result *out_cmp in {-1, 0, +1} on UTILITY_SUCCESS
+ * All internal sorting, indexing, and resolver call sites MUST call this API.
+ */
+utility_error_t utility_tri_vercmp_ex(
+    utility_distro_id_t distro,
+    const char *v1,
+    const char *v2,
+    int *out_cmp
+);
+
+/*
+ * Legacy int-returning wrapper preserved ONLY for backward compatibility with
+ * pre-existing callers on trusted inputs. Returns 0 on internal fault, which
+ * violates strict weak ordering if passed to qsort() or binary trees on
+ * untrusted strings; use utility_tri_vercmp_ex() for all sorting/indexing.
+ */
 int utility_tri_vercmp(
     utility_distro_id_t distro,
     const char *v1,
     const char *v2
+);
+
+/*
+ * Distro-aware dependency constraint evaluator built on utility_tri_vercmp_ex():
+ *   - Supports operators: "=", "==", "<<", "<", "<=", ">>", ">", ">="
+ *   - Preserves strict EVR semantics in utility_tri_vercmp_ex(), while applying
+ *     RPM dependency release-omission relaxation ONLY here when distro == RPM_PKG
+ *     and req_ver omits "-release" (per rpm-version(7) dependency matching).
+ *   - Writes *out_satisfied = 1 (satisfied) or 0 (not satisfied) on UTILITY_SUCCESS.
+ */
+utility_error_t utility_tri_pkg_dep_satisfies(
+    utility_distro_id_t distro,
+    const char *installed_ver,
+    const char *op,
+    const char *req_ver,
+    int *out_satisfied
 );
 
 /* Convenience dispatchers */

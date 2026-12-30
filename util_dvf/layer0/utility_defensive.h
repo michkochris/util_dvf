@@ -48,7 +48,8 @@ typedef enum {
     UTILITY_ERR_SEC_SYMLINK_ESCAPE = -17,
     UTILITY_ERR_SEC_BOMB_CAP = -18,
     UTILITY_ERR_SEC_FAULT_STATE = -19,
-    UTILITY_ERR_SEC_PEERCRED = -20
+    UTILITY_ERR_SEC_PEERCRED = -20,
+    UTILITY_ERR_NOT_FOUND = -21
 } utility_error_t;
 
 /* --- Secure Memory Management --- */

@@ -13,6 +13,7 @@
 
 #include "utility_portable.h"
 #include "utility_defensive.h"
+#include "utility_state.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -113,6 +114,11 @@ typedef struct {
     int  has_deb_repo_line;
     int  has_rpm_repo_line;
     int  has_arch_repo_line;
+
+    /* Fail-closed parser/validation fault latch (appended at tail; fixed-width ABI types) */
+    utility_i32_t cfg_state;   /* 0 = nominal, UTILITY_STATE_FAULT (-2) = faulted */
+    utility_i32_t fault_code;  /* utility_error_t numeric value of latched fault  */
+    utility_u32_t fault_line;  /* 1-based line number of fault (0 if programmatic)*/
 } utility_tri_cfg_t;
 
 /*
@@ -132,6 +138,7 @@ typedef struct {
     char cache_dir[UTILITY_CFG_PATH_MAX];
     char installed_pkg_bin[UTILITY_CFG_PATH_MAX];
     char installed_autocomplete_bin[UTILITY_CFG_PATH_MAX];
+    char pkgdeps_bin[UTILITY_CFG_PATH_MAX];
 } utility_repo_paths_t;
 
 /*
@@ -253,6 +260,39 @@ int utility_tri_cfg_host_sync_enabled(
 utility_error_t utility_tri_cfg_check_live_root(
     const utility_tri_cfg_t *cfg,
     int *out_is_live_root
+);
+
+/*
+ * Returns 1 if cfg is NULL or latched in UTILITY_STATE_FAULT, 0 if nominal.
+ */
+int utility_tri_cfg_is_faulted(const utility_tri_cfg_t *cfg);
+
+/*
+ * Boundary-checked confinement and symlink-escape gate:
+ *   - Rejects NULL, relative paths, control chars, and explicit ".." segments
+ *   - Verifies path is strictly confined within cfg->arch_utils_dir (or default
+ *     /srv/lib/arch-utils_dir) with a '/' or '\0' boundary (rejects sibling
+ *     prefix bypasses like /srv/lib/arch-utils_dir_evil)
+ *   - Audits existing ancestor components with lstat()/realpath() to reject
+ *     symlink escapes (UTILITY_ERR_SEC_SYMLINK_ESCAPE)
+ */
+utility_error_t utility_tri_cfg_check_confinement(
+    const utility_tri_cfg_t *cfg,
+    const char *path
+);
+
+/*
+ * Explicit operator CLI --root <alt-dir> override for rescue mountpoints
+ * (e.g. /tmp/rescue, /mnt/broken). Allows arbitrary absolute rescue roots
+ * while strictly rejecting faulted configs, relative paths, control bytes,
+ * explicit ".." traversal, direct forbidden host system roots (/etc, /proc,
+ * /sys, /dev, /boot, /usr, /bin, /sbin, /lib, /lib64, /var/lib, /root),
+ * and symlink escapes resolving to "/" or any forbidden host system root.
+ * Live-root "/" writes remain hard-gated by utility_tri_cfg_check_live_root().
+ */
+utility_error_t utility_tri_cfg_set_cli_root(
+    utility_tri_cfg_t *cfg,
+    const char *raw_root
 );
 
 #ifdef __cplusplus

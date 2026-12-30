@@ -28,6 +28,7 @@
 #include "utility_submatter.h"
 #include "utility_truematter.h"
 #include "utility_voidmatter.h"
+#include "utility_cmd.h"
 
 /* --- Filesystem & Metadata Applets (Stage 1) --- */
 
@@ -786,7 +787,19 @@ static const utility_applet_desc_t g_applets[] = {
     { "md5sum",    "Clean-room RFC 1321 MD5 digests (utility_digestion)",
       { "-c", NULL }, 1, applet_md5sum },
     { "sha256sum", "Clean-room FIPS 180-4 SHA-256 digests (utility_digestion)",
-      { "-c", NULL }, 1, applet_sha256sum }
+      { "-c", NULL }, 1, applet_sha256sum },
+    { "diff",      "Unified Myers diff generator (utility_diff)",
+      { "-u", "-U", "-q", "-L", "--brief", NULL }, 5, utility_cmd_diff_ctx },
+    { "patch",     "Confined TOCTOU-safe unified patch applier (utility_diff)",
+      { "-p", "-i", "-F", "-r", "--dry-run", "--allow-partial", NULL }, 6, utility_cmd_patch_ctx },
+    { "grep",      "ReDoS-proof Pike VM pattern search (utility_regex)",
+      { "-E", "-F", "-i", "-v", "-n", "-c", "-q", "-l", "-H", "-h", "-e", NULL }, 11, utility_cmd_grep_ctx },
+    { "egrep",     "Extended Pike VM pattern search (utility_regex -E)",
+      { "-i", "-v", "-n", "-c", "-q", "-l", "-H", "-h", "-e", NULL }, 9, utility_cmd_grep_ctx },
+    { "fgrep",     "Fixed-string literal search (utility_regex -F)",
+      { "-i", "-v", "-n", "-c", "-q", "-l", "-H", "-h", "-e", NULL }, 9, utility_cmd_grep_ctx },
+    { "expr",      "Overflow-safe Pratt integer evaluator (utility_expr)",
+      { "--checked64", "--wrap32", "--u64", NULL }, 3, utility_cmd_expr_ctx }
 };
 
 int utility_nullmatter_is_applet(const char *utility_name) {

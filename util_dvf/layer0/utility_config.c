@@ -9,8 +9,177 @@
  ******************************************************************************/
 
 #include "utility_config.h"
-#include <ctype.h>
 #include <limits.h>
+
+static int cfg_is_space(unsigned char c) {
+    return (c == (unsigned char)' '  || c == (unsigned char)'\t' ||
+            c == (unsigned char)'\n' || c == (unsigned char)'\r' ||
+            c == (unsigned char)'\v' || c == (unsigned char)'\f') ? 1 : 0;
+}
+
+static unsigned char cfg_to_lower(unsigned char c) {
+    if (c >= (unsigned char)'A' && c <= (unsigned char)'Z') {
+        return (unsigned char)(c + ((unsigned char)'a' - (unsigned char)'A'));
+    }
+    return c;
+}
+
+static void cfg_latch_fault(
+    utility_tri_cfg_t *cfg,
+    utility_error_t err,
+    utility_u32_t line_no
+) {
+    if (!cfg) {
+        return;
+    }
+    cfg->cfg_state = (utility_i32_t)UTILITY_STATE_FAULT;
+    cfg->fault_code = (utility_i32_t)err;
+    cfg->fault_line = line_no;
+}
+
+/*
+ * Exact prefix-boundary check: returns 1 iff path == prefix or
+ * path starts with prefix followed immediately by '/'.
+ * Prevents sibling-prefix bypasses such as /srv/lib/arch-utils_dir_evil.
+ */
+static int cfg_has_prefix_boundary(const char *path, const char *prefix) {
+    size_t plen;
+    if (!path || !prefix || prefix[0] == '\0') {
+        return 0;
+    }
+    plen = strlen(prefix);
+    while (plen > 1U && prefix[plen - 1U] == '/') {
+        plen--;
+    }
+    if (plen == 1U && prefix[0] == '/') {
+        return (path[0] == '/') ? 1 : 0;
+    }
+    if (strncmp(path, prefix, plen) != 0) {
+        return 0;
+    }
+    return (path[plen] == '\0' || path[plen] == '/') ? 1 : 0;
+}
+
+/* Returns 1 if raw or expanded path contains any explicit ".." path segment. */
+static int cfg_has_dotdot_segment(const char *path) {
+    const char *p = path;
+    if (!p) {
+        return 1;
+    }
+    while (*p != '\0') {
+        const char *seg;
+        size_t slen;
+        while (*p == '/') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        seg = p;
+        while (*p != '\0' && *p != '/') {
+            p++;
+        }
+        slen = (size_t)(p - seg);
+        if (slen == 2U && seg[0] == '.' && seg[1] == '.') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cfg_has_ctrl_bytes(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    if (!p) {
+        return 1;
+    }
+    while (*p != 0U) {
+        if (*p < 0x20U || *p == 0x7FU) {
+            return 1;
+        }
+        p++;
+    }
+    return 0;
+}
+
+/*
+ * Audit every existing path component from confined root down to path via
+ * lstat()/realpath() so symlinks cannot escape outside the confined root.
+ */
+static utility_error_t cfg_audit_symlinks_under_root(const char *path, const char *root) {
+    char root_real[UTILITY_CFG_PATH_MAX];
+    char cur[UTILITY_CFG_PATH_MAX];
+    char resolved[UTILITY_CFG_PATH_MAX];
+    size_t rlen;
+    size_t plen;
+    size_t pos;
+
+    if (!path || !root || root[0] != '/') {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+    if (!cfg_has_prefix_boundary(path, root)) {
+        return UTILITY_ERR_SEC_TRAVERSAL;
+    }
+
+    /* Resolve root canonical path if it exists on disk */
+    if (realpath(root, root_real) == NULL) {
+        size_t rl = strlen(root);
+        while (rl > 1U && root[rl - 1U] == '/') {
+            rl--;
+        }
+        if (rl >= sizeof(root_real)) {
+            return UTILITY_ERROR_BUFFER_OVERFLOW;
+        }
+        memcpy(root_real, root, rl);
+        root_real[rl] = '\0';
+    }
+
+    rlen = strlen(root);
+    while (rlen > 1U && root[rlen - 1U] == '/') {
+        rlen--;
+    }
+    plen = strlen(path);
+    if (plen >= sizeof(cur)) {
+        return UTILITY_ERROR_BUFFER_OVERFLOW;
+    }
+
+    /* Walk each component boundary at and below root */
+    pos = rlen;
+    for (;;) {
+        struct stat st;
+        size_t next_pos = pos;
+
+        if (next_pos > 0U) {
+            memcpy(cur, path, next_pos);
+            cur[next_pos] = '\0';
+            if (lstat(cur, &st) == 0) {
+                if (S_ISLNK(st.st_mode)) {
+                    if (realpath(cur, resolved) == NULL) {
+                        return UTILITY_ERR_SEC_SYMLINK_ESCAPE;
+                    }
+                    if (!cfg_has_prefix_boundary(resolved, root_real)) {
+                        return UTILITY_ERR_SEC_SYMLINK_ESCAPE;
+                    }
+                }
+            }
+        }
+
+        if (next_pos >= plen) {
+            break;
+        }
+        while (next_pos < plen && path[next_pos] == '/') {
+            next_pos++;
+        }
+        if (next_pos >= plen) {
+            break;
+        }
+        while (next_pos < plen && path[next_pos] != '/') {
+            next_pos++;
+        }
+        pos = next_pos;
+    }
+
+    return UTILITY_SUCCESS;
+}
 
 static void cfg_copy_str(char *dst, size_t dst_sz, const char *src) {
     size_t len;
@@ -66,11 +235,11 @@ static char *cfg_trim_inplace(char *s) {
     if (!s) {
         return s;
     }
-    while (*s != '\0' && isspace((unsigned char)*s)) {
+    while (*s != '\0' && cfg_is_space((unsigned char)*s)) {
         s++;
     }
     end = s + strlen(s);
-    while (end > s && isspace((unsigned char)end[-1])) {
+    while (end > s && cfg_is_space((unsigned char)end[-1])) {
         end--;
     }
     *end = '\0';
@@ -134,6 +303,9 @@ static int cfg_check_safe_path_value(const char *val) {
         return -1;
     }
     if (strlen(val) >= UTILITY_CFG_PATH_MAX) {
+        return -1;
+    }
+    if (cfg_has_ctrl_bytes(val)) {
         return -1;
     }
     return 0;
@@ -372,175 +544,228 @@ static int cfg_normalize_path_lexical(const char *in_path, char *out_buf, size_t
 }
 
 /*
- * Parse a Debian-style repository line:
- *   deb <url> <suite> <component> [...]
- * Captures the first active deb line into mirror_url / suite / component.
+ * Parse and validate a Debian-style repository line:
+ *   deb [opts] <url> <suite> <component> [...]
+ * Multiple repo lines are allowed; the first populates primary mirror fields.
+ * Malformed lines (unclosed '[', missing URL/suite/component) return an error.
  */
-static void cfg_try_parse_deb_line(utility_tri_cfg_t *cfg, const char *trimmed) {
+static utility_error_t cfg_try_parse_deb_line(utility_tri_cfg_t *cfg, const char *trimmed, int is_src_only) {
     char copy[1024];
     char *p;
     char *tok_url;
     char *tok_suite;
     char *tok_comp;
+    size_t prefix_len = is_src_only ? 8U : 4U;
 
-    if (!cfg || !trimmed || cfg->has_deb_repo_line) {
-        return;
-    }
-    if (strncmp(trimmed, "deb ", 4) != 0 && strncmp(trimmed, "deb\t", 4) != 0) {
-        return;
+    if (!cfg || !trimmed) {
+        return UTILITY_ERROR_NULL_POINTER;
     }
 
-    cfg_copy_str(copy, sizeof(copy), trimmed + 4);
+    cfg_copy_str(copy, sizeof(copy), trimmed + prefix_len);
     p = copy;
-    while (*p != '\0' && isspace((unsigned char)*p)) {
+    while (*p != '\0' && cfg_is_space((unsigned char)*p)) {
         p++;
     }
     /* Skip optional [arch=...] bracket option */
     if (*p == '[') {
         char *rb = strchr(p, ']');
         if (!rb) {
-            return;
+            return UTILITY_ERROR_INVALID_INPUT;
         }
         p = rb + 1;
-        while (*p != '\0' && isspace((unsigned char)*p)) {
+        while (*p != '\0' && cfg_is_space((unsigned char)*p)) {
             p++;
         }
     }
 
     tok_url = p;
-    while (*p != '\0' && !isspace((unsigned char)*p)) {
+    while (*p != '\0' && !cfg_is_space((unsigned char)*p)) {
         p++;
     }
-    if (*p == '\0') {
-        return;
+    if (tok_url == p || *p == '\0') {
+        return UTILITY_ERROR_INVALID_INPUT;
     }
     *p++ = '\0';
-    while (*p != '\0' && isspace((unsigned char)*p)) {
+    while (*p != '\0' && cfg_is_space((unsigned char)*p)) {
         p++;
     }
 
     tok_suite = p;
-    while (*p != '\0' && !isspace((unsigned char)*p)) {
+    while (*p != '\0' && !cfg_is_space((unsigned char)*p)) {
         p++;
     }
-    if (*p == '\0') {
-        return;
+    if (tok_suite == p || *p == '\0') {
+        return UTILITY_ERROR_INVALID_INPUT;
     }
     *p++ = '\0';
-    while (*p != '\0' && isspace((unsigned char)*p)) {
+    while (*p != '\0' && cfg_is_space((unsigned char)*p)) {
         p++;
     }
 
     tok_comp = p;
-    while (*p != '\0' && !isspace((unsigned char)*p)) {
+    while (*p != '\0' && !cfg_is_space((unsigned char)*p)) {
         p++;
     }
     *p = '\0';
 
-    if (tok_url[0] != '\0' && tok_suite[0] != '\0' && tok_comp[0] != '\0') {
+    if (tok_url[0] == '\0' || tok_suite[0] == '\0' || tok_comp[0] == '\0') {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+    if (!is_src_only && !cfg->has_deb_repo_line) {
         cfg_copy_str(cfg->mirror_url, sizeof(cfg->mirror_url), tok_url);
         cfg_copy_str(cfg->suite, sizeof(cfg->suite), tok_suite);
         cfg_copy_str(cfg->component, sizeof(cfg->component), tok_comp);
         cfg->has_deb_repo_line = 1;
     }
+    return UTILITY_SUCCESS;
 }
 
 /*
- * Parse an RPM repository source line:
- *   rpm <base_url> [...]
- * Captures the first active rpm line into fedora_mirror_url.
+ * Parse and validate an RPM repository source line:
+ *   rpm [opts] <base_url> [...]
+ * Multiple repo lines are allowed; the first populates fedora_mirror_url.
  */
-static void cfg_try_parse_rpm_line(utility_tri_cfg_t *cfg, const char *trimmed) {
+static utility_error_t cfg_try_parse_rpm_line(utility_tri_cfg_t *cfg, const char *trimmed) {
     char copy[1024];
     char *p;
     char *tok_url;
 
-    if (!cfg || !trimmed || cfg->has_rpm_repo_line) {
-        return;
-    }
-    if (strncmp(trimmed, "rpm ", 4) != 0 && strncmp(trimmed, "rpm\t", 4) != 0) {
-        return;
+    if (!cfg || !trimmed) {
+        return UTILITY_ERROR_NULL_POINTER;
     }
 
     cfg_copy_str(copy, sizeof(copy), trimmed + 4);
     p = copy;
-    while (*p != '\0' && isspace((unsigned char)*p)) {
+    while (*p != '\0' && cfg_is_space((unsigned char)*p)) {
         p++;
     }
     if (*p == '[') {
         char *rb = strchr(p, ']');
         if (!rb) {
-            return;
+            return UTILITY_ERROR_INVALID_INPUT;
         }
         p = rb + 1;
-        while (*p != '\0' && isspace((unsigned char)*p)) {
+        while (*p != '\0' && cfg_is_space((unsigned char)*p)) {
             p++;
         }
     }
     tok_url = p;
-    while (*p != '\0' && !isspace((unsigned char)*p)) {
+    while (*p != '\0' && !cfg_is_space((unsigned char)*p)) {
         p++;
     }
     *p = '\0';
 
-    if (tok_url[0] != '\0') {
+    if (tok_url[0] == '\0') {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+    if (!cfg->has_rpm_repo_line) {
         cfg_copy_str(cfg->fedora_mirror_url, sizeof(cfg->fedora_mirror_url), tok_url);
         cfg->has_rpm_repo_line = 1;
     }
+    return UTILITY_SUCCESS;
 }
 
-static void cfg_try_parse_arch_line(utility_tri_cfg_t *cfg, const char *line) {
+/*
+ * Parse and validate an Arch/ALPM repository source line:
+ *   arch [opts] <base_url> [repo_name]
+ * Multiple repo lines are allowed; the first populates arch_mirror_url / arch_repo_name.
+ */
+static utility_error_t cfg_try_parse_arch_line(utility_tri_cfg_t *cfg, const char *line) {
     char buf[1024];
     char *p;
     char *tok_url;
     char *tok_repo = NULL;
 
-    if (!cfg || !line || cfg->has_arch_repo_line) {
-        return;
+    if (!cfg || !line) {
+        return UTILITY_ERROR_NULL_POINTER;
     }
     cfg_copy_str(buf, sizeof(buf), line);
     p = buf;
-    while (*p != '\0' && !isspace((unsigned char)*p)) {
+    while (*p != '\0' && !cfg_is_space((unsigned char)*p)) {
         p++;
     }
-    while (*p != '\0' && isspace((unsigned char)*p)) {
+    while (*p != '\0' && cfg_is_space((unsigned char)*p)) {
         p++;
     }
     if (*p == '[') {
         char *rb = strchr(p, ']');
         if (!rb) {
-            return;
+            return UTILITY_ERROR_INVALID_INPUT;
         }
         p = rb + 1;
-        while (*p != '\0' && isspace((unsigned char)*p)) {
+        while (*p != '\0' && cfg_is_space((unsigned char)*p)) {
             p++;
         }
     }
     tok_url = p;
-    while (*p != '\0' && !isspace((unsigned char)*p)) {
+    while (*p != '\0' && !cfg_is_space((unsigned char)*p)) {
         p++;
     }
     if (*p != '\0') {
         *p++ = '\0';
-        while (*p != '\0' && isspace((unsigned char)*p)) {
+        while (*p != '\0' && cfg_is_space((unsigned char)*p)) {
             p++;
         }
         if (*p != '\0' && *p != '#') {
             tok_repo = p;
-            while (*p != '\0' && !isspace((unsigned char)*p)) {
+            while (*p != '\0' && !cfg_is_space((unsigned char)*p)) {
                 p++;
             }
             *p = '\0';
         }
     }
 
-    if (tok_url[0] != '\0') {
+    if (tok_url[0] == '\0') {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+    if (!cfg->has_arch_repo_line) {
         cfg_copy_str(cfg->arch_mirror_url, sizeof(cfg->arch_mirror_url), tok_url);
         cfg->has_arch_repo_line = 1;
         if (tok_repo && tok_repo[0] != '\0') {
             cfg_copy_str(cfg->arch_repo_name, sizeof(cfg->arch_repo_name), tok_repo);
         }
     }
+    return UTILITY_SUCCESS;
+}
+
+/*
+ * O(1), zero-heap bit index for Layer 0 scalar keys (per-file duplicate check).
+ * Returns -1 for unknown/overlay keys, or bit index 0..31 for canonical Layer 0 keys.
+ */
+static int cfg_scalar_key_bit(const char *key) {
+    if (!key) return -1;
+    if (strcmp(key, "ARCH_UTILS_CONFIG_PATH") == 0) return 0;
+    if (strcmp(key, "debian_dir") == 0) return 1;
+    if (strcmp(key, "fedora_dir") == 0) return 2;
+    if (strcmp(key, "arch_dir") == 0) return 3;
+    if (strcmp(key, "target_root") == 0 || strcmp(key, "install_dir") == 0) return 4;
+    if (strcmp(key, "arch-utils_dir") == 0 || strcmp(key, "arch_utils_dir") == 0) return 5;
+    if (strcmp(key, "download_dir") == 0) return 6;
+    if (strcmp(key, "control_dir") == 0) return 7;
+    if (strcmp(key, "build_dir") == 0) return 8;
+    if (strcmp(key, "arch-utils_db") == 0 || strcmp(key, "arch_utils_db") == 0 ||
+        strcmp(key, "db_root") == 0) return 9;
+    if (strcmp(key, "target_sysroot") == 0) return 10;
+    if (strcmp(key, "target_pkgs") == 0) return 11;
+    if (strcmp(key, "target_arch") == 0 || strcmp(key, "arch") == 0 ||
+        strcmp(key, "architecture") == 0) return 12;
+    if (strcmp(key, "mirror_url") == 0) return 13;
+    if (strcmp(key, "fedora_mirror_url") == 0 || strcmp(key, "rpm_mirror_url") == 0) return 14;
+    if (strcmp(key, "arch_mirror_url") == 0 || strcmp(key, "alpm_mirror_url") == 0) return 15;
+    if (strcmp(key, "arch_repo_name") == 0 || strcmp(key, "arch_repo") == 0) return 16;
+    if (strcmp(key, "suite") == 0) return 17;
+    if (strcmp(key, "component") == 0) return 18;
+    if (strcmp(key, "max_threads") == 0) return 19;
+    if (strcmp(key, "connect_timeout_ms") == 0) return 20;
+    if (strcmp(key, "io_timeout_ms") == 0) return 21;
+    if (strcmp(key, "allow_live_root") == 0) return 22;
+    if (strcmp(key, "clean_up") == 0 || strcmp(key, "cleanup") == 0) return 23;
+    if (strcmp(key, "md5_checks") == 0) return 24;
+    if (strcmp(key, "gpg_check") == 0) return 25;
+    if (strcmp(key, "dpkg_host") == 0 || strcmp(key, "deb_host") == 0) return 26;
+    if (strcmp(key, "rpm_host") == 0) return 27;
+    if (strcmp(key, "pacman_host") == 0 || strcmp(key, "arch_host") == 0) return 28;
+    return -1;
 }
 
 static utility_error_t cfg_parse_stream(
@@ -550,51 +775,93 @@ static utility_error_t cfg_parse_stream(
     void *extra_ctx
 ) {
     char line[2048];
+    utility_u64_t seen_mask = (utility_u64_t)0U;
+    utility_u32_t line_no = (utility_u32_t)0U;
 
     while (fgets(line, (int)sizeof(line), fp) != NULL) {
+        size_t raw_len;
         char *trimmed;
         char *eq;
         char *key;
         char *val;
         int recognized = 0;
+        int key_bit;
         utility_error_t rc;
+
+        line_no++;
+        raw_len = strlen(line);
+
+        /* Detect overlong lines while permitting exact-buffer-fill EOF lines */
+        if (raw_len > 0U && line[raw_len - 1U] != '\n' && !feof(fp)) {
+            int peek_ch = fgetc(fp);
+            if (peek_ch != EOF && peek_ch != '\n') {
+                cfg_latch_fault(cfg, UTILITY_ERROR_SIZE_LIMIT, line_no);
+                return UTILITY_ERROR_SIZE_LIMIT;
+            }
+        }
+
+        /* Strip trailing CR/LF so CRLF-edited configs never poison keys or paths */
+        while (raw_len > 0U && (line[raw_len - 1U] == '\n' || line[raw_len - 1U] == '\r')) {
+            line[--raw_len] = '\0';
+        }
 
         trimmed = cfg_trim_inplace(line);
         if (trimmed[0] == '\0' || trimmed[0] == '#' || trimmed[0] == ';') {
             continue;
         }
 
-        /* Handle repository source lines like 'deb http://...', 'rpm http://...', or 'arch http://...' */
+        /* Multi-line repository declarations (deb / rpm / arch / deb-src) are allowed to repeat */
         if (strncmp(trimmed, "deb ", 4) == 0 || strncmp(trimmed, "deb\t", 4) == 0) {
-            cfg_try_parse_deb_line(cfg, trimmed);
+            rc = cfg_try_parse_deb_line(cfg, trimmed, 0);
+            if (rc != UTILITY_SUCCESS) {
+                cfg_latch_fault(cfg, rc, line_no);
+                return rc;
+            }
             if (extra_cb) {
                 if (extra_cb(trimmed, "", extra_ctx) != 0) {
+                    cfg_latch_fault(cfg, UTILITY_ERROR_INVALID_INPUT, line_no);
                     return UTILITY_ERROR_INVALID_INPUT;
                 }
             }
             continue;
         }
         if (strncmp(trimmed, "rpm ", 4) == 0 || strncmp(trimmed, "rpm\t", 4) == 0) {
-            cfg_try_parse_rpm_line(cfg, trimmed);
+            rc = cfg_try_parse_rpm_line(cfg, trimmed);
+            if (rc != UTILITY_SUCCESS) {
+                cfg_latch_fault(cfg, rc, line_no);
+                return rc;
+            }
             if (extra_cb) {
                 if (extra_cb(trimmed, "", extra_ctx) != 0) {
+                    cfg_latch_fault(cfg, UTILITY_ERROR_INVALID_INPUT, line_no);
                     return UTILITY_ERROR_INVALID_INPUT;
                 }
             }
             continue;
         }
         if (strncmp(trimmed, "arch ", 5) == 0 || strncmp(trimmed, "arch\t", 5) == 0) {
-            cfg_try_parse_arch_line(cfg, trimmed);
+            rc = cfg_try_parse_arch_line(cfg, trimmed);
+            if (rc != UTILITY_SUCCESS) {
+                cfg_latch_fault(cfg, rc, line_no);
+                return rc;
+            }
             if (extra_cb) {
                 if (extra_cb(trimmed, "", extra_ctx) != 0) {
+                    cfg_latch_fault(cfg, UTILITY_ERROR_INVALID_INPUT, line_no);
                     return UTILITY_ERROR_INVALID_INPUT;
                 }
             }
             continue;
         }
         if (strncmp(trimmed, "deb-src ", 8) == 0 || strncmp(trimmed, "deb-src\t", 8) == 0) {
+            rc = cfg_try_parse_deb_line(cfg, trimmed, 1);
+            if (rc != UTILITY_SUCCESS) {
+                cfg_latch_fault(cfg, rc, line_no);
+                return rc;
+            }
             if (extra_cb) {
                 if (extra_cb(trimmed, "", extra_ctx) != 0) {
+                    cfg_latch_fault(cfg, UTILITY_ERROR_INVALID_INPUT, line_no);
                     return UTILITY_ERROR_INVALID_INPUT;
                 }
             }
@@ -605,31 +872,54 @@ static utility_error_t cfg_parse_stream(
         if (!eq) {
             if (extra_cb) {
                 if (extra_cb(trimmed, "", extra_ctx) != 0) {
+                    cfg_latch_fault(cfg, UTILITY_ERROR_INVALID_INPUT, line_no);
                     return UTILITY_ERROR_INVALID_INPUT;
                 }
+                continue;
             }
-            continue;
+            cfg_latch_fault(cfg, UTILITY_ERROR_INVALID_INPUT, line_no);
+            return UTILITY_ERROR_INVALID_INPUT;
         }
 
         *eq = '\0';
         key = cfg_trim_inplace(trimmed);
         val = cfg_unquote_inplace(cfg_trim_inplace(eq + 1));
         if (key[0] == '\0') {
-            continue;
+            cfg_latch_fault(cfg, UTILITY_ERROR_INVALID_INPUT, line_no);
+            return UTILITY_ERROR_INVALID_INPUT;
+        }
+
+        /* Per-file duplicate scalar key detection (overlays start with a fresh mask) */
+        key_bit = cfg_scalar_key_bit(key);
+        if (key_bit >= 0) {
+            utility_u64_t bit = ((utility_u64_t)1U) << (unsigned int)key_bit;
+            if ((seen_mask & bit) != (utility_u64_t)0U) {
+                cfg_latch_fault(cfg, UTILITY_ERROR_INVALID_INPUT, line_no);
+                return UTILITY_ERROR_INVALID_INPUT;
+            }
+            seen_mask |= bit;
         }
 
         rc = utility_tri_cfg_set_kv(cfg, key, val, &recognized);
         if (rc != UTILITY_SUCCESS) {
+            cfg_latch_fault(cfg, rc, line_no);
             return rc;
         }
-        if (!recognized && extra_cb) {
-            if (extra_cb(key, val, extra_ctx) != 0) {
+        if (!recognized) {
+            if (extra_cb) {
+                if (extra_cb(key, val, extra_ctx) != 0) {
+                    cfg_latch_fault(cfg, UTILITY_ERROR_INVALID_INPUT, line_no);
+                    return UTILITY_ERROR_INVALID_INPUT;
+                }
+            } else {
+                cfg_latch_fault(cfg, UTILITY_ERROR_INVALID_INPUT, line_no);
                 return UTILITY_ERROR_INVALID_INPUT;
             }
         }
     }
 
     if (ferror(fp)) {
+        cfg_latch_fault(cfg, UTILITY_ERROR, line_no);
         return UTILITY_ERROR;
     }
     return UTILITY_SUCCESS;
@@ -680,6 +970,9 @@ void utility_tri_cfg_init(utility_tri_cfg_t *cfg) {
     cfg->has_deb_repo_line = 0;
     cfg->has_rpm_repo_line = 0;
     cfg->has_arch_repo_line = 0;
+    cfg->cfg_state = (utility_i32_t)0;
+    cfg->fault_code = (utility_i32_t)UTILITY_SUCCESS;
+    cfg->fault_line = (utility_u32_t)0U;
 }
 
 utility_error_t utility_tri_cfg_set_target_spec(
@@ -741,20 +1034,107 @@ utility_error_t utility_tri_cfg_set_target_spec(
     return UTILITY_SUCCESS;
 }
 
-static utility_error_t cfg_expand_and_store_path(char *dst, size_t dst_sz, const char *val) {
+static int cfg_is_forbidden_system_root(const char *path) {
+    static const char *const k_forbidden[] = {
+        "/var/lib",
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/root"
+    };
+    size_t i;
+    for (i = 0U; i < (sizeof(k_forbidden) / sizeof(k_forbidden[0])); i++) {
+        if (cfg_has_prefix_boundary(path, k_forbidden[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static utility_error_t cfg_expand_and_store_path_ex(
+    const utility_tri_cfg_t *cfg,
+    char *dst,
+    size_t dst_sz,
+    const char *val,
+    int allow_live_root_slash
+) {
     char expanded[UTILITY_CFG_PATH_MAX];
+    const char *base_root;
+    size_t base_len;
     utility_error_t rc;
 
     if (cfg_check_safe_path_value(val) != 0) {
         return UTILITY_ERROR_INVALID_INPUT;
     }
+    /* Reject explicit ".." traversal segments BEFORE expansion or lexical collapse */
+    if (cfg_has_dotdot_segment(val)) {
+        return UTILITY_ERR_SEC_TRAVERSAL;
+    }
+
     rc = utility_tri_cfg_expand_path(val, expanded, sizeof(expanded));
     if (rc != UTILITY_SUCCESS) {
         return rc;
     }
-    if (expanded[0] == '\0') {
+    if (expanded[0] == '\0' || expanded[0] != '/') {
         return UTILITY_ERROR_INVALID_INPUT;
     }
+    if (cfg_has_ctrl_bytes(expanded)) {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+    if (cfg_has_dotdot_segment(expanded)) {
+        return UTILITY_ERR_SEC_TRAVERSAL;
+    }
+    if (strcmp(expanded, "/") == 0) {
+        if (!allow_live_root_slash) {
+            return UTILITY_ERR_SEC_TRAVERSAL;
+        }
+        cfg_copy_str(dst, dst_sz, expanded);
+        return UTILITY_SUCCESS;
+    }
+    if (cfg_is_forbidden_system_root(expanded)) {
+        return UTILITY_ERR_SEC_TRAVERSAL;
+    }
+
+    /* Block sibling-prefix bypasses against the configured Layer 0 base root */
+    base_root = (cfg && cfg->arch_utils_dir[0] != '\0')
+                    ? cfg->arch_utils_dir
+                    : UTILITY_DEFAULT_ARCH_UTILS_DIR;
+    base_len = strlen(base_root);
+    while (base_len > 1U && base_root[base_len - 1U] == '/') {
+        base_len--;
+    }
+    if (base_len > 1U && strncmp(expanded, base_root, base_len) == 0) {
+        if (expanded[base_len] != '\0' && expanded[base_len] != '/') {
+            return UTILITY_ERR_SEC_TRAVERSAL;
+        }
+        rc = cfg_audit_symlinks_under_root(expanded, base_root);
+        if (rc != UTILITY_SUCCESS) {
+            return rc;
+        }
+    } else if (cfg_has_prefix_boundary(expanded, "/srv/lib")) {
+        rc = cfg_audit_symlinks_under_root(expanded, "/srv/lib");
+        if (rc != UTILITY_SUCCESS) {
+            return rc;
+        }
+    } else if (cfg_has_prefix_boundary(expanded, "/mnt/arch-utils")) {
+        rc = cfg_audit_symlinks_under_root(expanded, "/mnt/arch-utils");
+        if (rc != UTILITY_SUCCESS) {
+            return rc;
+        }
+    } else if (cfg_has_prefix_boundary(expanded, "/tmp")) {
+        rc = cfg_audit_symlinks_under_root(expanded, "/tmp");
+        if (rc != UTILITY_SUCCESS) {
+            return rc;
+        }
+    }
+
     cfg_copy_str(dst, dst_sz, expanded);
     return UTILITY_SUCCESS;
 }
@@ -781,7 +1161,7 @@ utility_error_t utility_tri_cfg_set_kv(
     }
     if (strcmp(key, "debian_dir") == 0) {
         if (out_recognized) *out_recognized = 1;
-        rc = cfg_expand_and_store_path(cfg->debian_dir, sizeof(cfg->debian_dir), val);
+        rc = cfg_expand_and_store_path_ex(cfg, cfg->debian_dir, sizeof(cfg->debian_dir), val, 0);
         if (rc == UTILITY_SUCCESS) {
             cfg->explicit_debian_dir = 1;
         }
@@ -789,7 +1169,7 @@ utility_error_t utility_tri_cfg_set_kv(
     }
     if (strcmp(key, "fedora_dir") == 0) {
         if (out_recognized) *out_recognized = 1;
-        rc = cfg_expand_and_store_path(cfg->fedora_dir, sizeof(cfg->fedora_dir), val);
+        rc = cfg_expand_and_store_path_ex(cfg, cfg->fedora_dir, sizeof(cfg->fedora_dir), val, 0);
         if (rc == UTILITY_SUCCESS) {
             cfg->explicit_fedora_dir = 1;
         }
@@ -797,7 +1177,7 @@ utility_error_t utility_tri_cfg_set_kv(
     }
     if (strcmp(key, "arch_dir") == 0) {
         if (out_recognized) *out_recognized = 1;
-        rc = cfg_expand_and_store_path(cfg->arch_dir, sizeof(cfg->arch_dir), val);
+        rc = cfg_expand_and_store_path_ex(cfg, cfg->arch_dir, sizeof(cfg->arch_dir), val, 0);
         if (rc == UTILITY_SUCCESS) {
             cfg->explicit_arch_dir = 1;
         }
@@ -806,7 +1186,7 @@ utility_error_t utility_tri_cfg_set_kv(
     if (strcmp(key, "target_root") == 0 || strcmp(key, "install_dir") == 0) {
         char expanded[UTILITY_CFG_PATH_MAX];
         if (out_recognized) *out_recognized = 1;
-        rc = cfg_expand_and_store_path(expanded, sizeof(expanded), val);
+        rc = cfg_expand_and_store_path_ex(cfg, expanded, sizeof(expanded), val, 1);
         if (rc != UTILITY_SUCCESS) return rc;
         cfg_copy_str(cfg->target_root, sizeof(cfg->target_root), expanded);
         cfg_copy_str(cfg->install_dir, sizeof(cfg->install_dir), expanded);
@@ -814,23 +1194,24 @@ utility_error_t utility_tri_cfg_set_kv(
     }
     if (strcmp(key, "arch-utils_dir") == 0 || strcmp(key, "arch_utils_dir") == 0) {
         if (out_recognized) *out_recognized = 1;
-        return cfg_expand_and_store_path(cfg->arch_utils_dir, sizeof(cfg->arch_utils_dir), val);
+        return cfg_expand_and_store_path_ex(cfg, cfg->arch_utils_dir, sizeof(cfg->arch_utils_dir), val, 0);
     }
     if (strcmp(key, "download_dir") == 0) {
         if (out_recognized) *out_recognized = 1;
-        return cfg_expand_and_store_path(cfg->download_dir, sizeof(cfg->download_dir), val);
+        return cfg_expand_and_store_path_ex(cfg, cfg->download_dir, sizeof(cfg->download_dir), val, 0);
     }
     if (strcmp(key, "control_dir") == 0) {
         if (out_recognized) *out_recognized = 1;
-        return cfg_expand_and_store_path(cfg->control_dir, sizeof(cfg->control_dir), val);
+        return cfg_expand_and_store_path_ex(cfg, cfg->control_dir, sizeof(cfg->control_dir), val, 0);
     }
     if (strcmp(key, "build_dir") == 0) {
         if (out_recognized) *out_recognized = 1;
-        return cfg_expand_and_store_path(cfg->build_dir, sizeof(cfg->build_dir), val);
+        return cfg_expand_and_store_path_ex(cfg, cfg->build_dir, sizeof(cfg->build_dir), val, 0);
     }
-    if (strcmp(key, "arch-utils_db") == 0 || strcmp(key, "arch_utils_db") == 0) {
+    if (strcmp(key, "arch-utils_db") == 0 || strcmp(key, "arch_utils_db") == 0 ||
+        strcmp(key, "db_root") == 0) {
         if (out_recognized) *out_recognized = 1;
-        rc = cfg_expand_and_store_path(cfg->arch_utils_db, sizeof(cfg->arch_utils_db), val);
+        rc = cfg_expand_and_store_path_ex(cfg, cfg->arch_utils_db, sizeof(cfg->arch_utils_db), val, 0);
         if (rc != UTILITY_SUCCESS) return rc;
         if (!cfg->explicit_debian_dir) {
             cfg_join_path(cfg->debian_dir, sizeof(cfg->debian_dir), cfg->arch_utils_db, "deb");
@@ -845,11 +1226,11 @@ utility_error_t utility_tri_cfg_set_kv(
     }
     if (strcmp(key, "target_sysroot") == 0) {
         if (out_recognized) *out_recognized = 1;
-        return cfg_expand_and_store_path(cfg->target_sysroot, sizeof(cfg->target_sysroot), val);
+        return cfg_expand_and_store_path_ex(cfg, cfg->target_sysroot, sizeof(cfg->target_sysroot), val, 0);
     }
     if (strcmp(key, "target_pkgs") == 0) {
         if (out_recognized) *out_recognized = 1;
-        return cfg_expand_and_store_path(cfg->target_pkgs, sizeof(cfg->target_pkgs), val);
+        return cfg_expand_and_store_path_ex(cfg, cfg->target_pkgs, sizeof(cfg->target_pkgs), val, 0);
     }
     if (strcmp(key, "target_arch") == 0) {
         if (out_recognized) *out_recognized = 1;
@@ -905,7 +1286,7 @@ utility_error_t utility_tri_cfg_set_kv(
         cfg_copy_str(cfg->component, sizeof(cfg->component), val);
         return UTILITY_SUCCESS;
     }
-    if (strcmp(key, "arch") == 0) {
+    if (strcmp(key, "arch") == 0 || strcmp(key, "architecture") == 0) {
         if (out_recognized) *out_recognized = 1;
         return utility_tri_cfg_set_target_spec(cfg, val, 0);
     }
@@ -1015,7 +1396,7 @@ int utility_tri_cfg_host_sync_enabled(
         return 0;
     }
     for (i = 0; i < sizeof(low) - 1U && v[i] != '\0'; i++) {
-        low[i] = (char)tolower((unsigned char)v[i]);
+        low[i] = (char)cfg_to_lower((unsigned char)v[i]);
     }
     low[i] = '\0';
 
@@ -1107,6 +1488,9 @@ utility_error_t utility_tri_cfg_overlay_file(
     if (!cfg || !path) {
         return UTILITY_ERROR_NULL_POINTER;
     }
+    if (cfg->cfg_state == (utility_i32_t)UTILITY_STATE_FAULT) {
+        return UTILITY_ERR_SEC_FAULT_STATE;
+    }
     fp = fopen(path, "r");
     if (!fp) {
         return UTILITY_ERROR;
@@ -1161,6 +1545,9 @@ utility_error_t utility_tri_cfg_resolve_paths(
 
     if (!cfg || !out_paths) {
         return UTILITY_ERROR_NULL_POINTER;
+    }
+    if (cfg->cfg_state == (utility_i32_t)UTILITY_STATE_FAULT) {
+        return UTILITY_ERR_SEC_FAULT_STATE;
     }
     memset(out_paths, 0, sizeof(*out_paths));
 
@@ -1247,7 +1634,8 @@ utility_error_t utility_tri_cfg_resolve_paths(
         cfg_join_path(out_paths->installed_dir, sizeof(out_paths->installed_dir), computed_base, "installed") != 0 ||
         cfg_join_path(out_paths->cache_dir, sizeof(out_paths->cache_dir), computed_base, "cache") != 0 ||
         cfg_join_path(out_paths->installed_pkg_bin, sizeof(out_paths->installed_pkg_bin), computed_base, "installed_pkg.bin") != 0 ||
-        cfg_join_path(out_paths->installed_autocomplete_bin, sizeof(out_paths->installed_autocomplete_bin), computed_base, "installed_autocomplete.bin") != 0) {
+        cfg_join_path(out_paths->installed_autocomplete_bin, sizeof(out_paths->installed_autocomplete_bin), computed_base, "installed_autocomplete.bin") != 0 ||
+        cfg_join_path(out_paths->pkgdeps_bin, sizeof(out_paths->pkgdeps_bin), computed_base, "pkgdeps.bin") != 0) {
         return UTILITY_ERROR_BUFFER_OVERFLOW;
     }
 
@@ -1269,6 +1657,9 @@ utility_error_t utility_tri_cfg_check_live_root(
     }
     if (!cfg) {
         return UTILITY_ERROR_NULL_POINTER;
+    }
+    if (cfg->cfg_state == (utility_i32_t)UTILITY_STATE_FAULT) {
+        return UTILITY_ERR_SEC_FAULT_STATE;
     }
     if (cfg->target_root[0] == '\0') {
         return UTILITY_ERROR_INVALID_INPUT;
@@ -1296,5 +1687,150 @@ utility_error_t utility_tri_cfg_check_live_root(
         }
     }
 
+    return UTILITY_SUCCESS;
+}
+
+int utility_tri_cfg_is_faulted(const utility_tri_cfg_t *cfg) {
+    if (!cfg) {
+        return 1;
+    }
+    return (cfg->cfg_state == (utility_i32_t)UTILITY_STATE_FAULT) ? 1 : 0;
+}
+
+utility_error_t utility_tri_cfg_check_confinement(
+    const utility_tri_cfg_t *cfg,
+    const char *path
+) {
+    const char *root;
+    if (!cfg || !path) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    if (cfg->cfg_state == (utility_i32_t)UTILITY_STATE_FAULT) {
+        return UTILITY_ERR_SEC_FAULT_STATE;
+    }
+    if (path[0] != '/' || strlen(path) >= UTILITY_CFG_PATH_MAX || cfg_has_ctrl_bytes(path)) {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+    if (cfg_has_dotdot_segment(path)) {
+        return UTILITY_ERR_SEC_TRAVERSAL;
+    }
+    root = (cfg->arch_utils_dir[0] != '\0')
+               ? cfg->arch_utils_dir
+               : UTILITY_DEFAULT_ARCH_UTILS_DIR;
+    if (cfg_has_prefix_boundary(path, root)) {
+        return cfg_audit_symlinks_under_root(path, root);
+    }
+    if (cfg_has_prefix_boundary(path, "/tmp")) {
+        return cfg_audit_symlinks_under_root(path, "/tmp");
+    }
+    if (cfg_has_prefix_boundary(path, "/mnt/arch-utils")) {
+        return cfg_audit_symlinks_under_root(path, "/mnt/arch-utils");
+    }
+    return UTILITY_ERR_SEC_TRAVERSAL;
+}
+
+static utility_error_t cfg_audit_cli_root_symlinks(const char *expanded) {
+    char cur[UTILITY_CFG_PATH_MAX];
+    char resolved[UTILITY_CFG_PATH_MAX];
+    size_t plen;
+    size_t pos;
+
+    if (!expanded || expanded[0] != '/') {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+    plen = strlen(expanded);
+    if (plen >= sizeof(cur)) {
+        return UTILITY_ERROR_BUFFER_OVERFLOW;
+    }
+
+    pos = 0U;
+    while (pos < plen) {
+        struct stat st;
+        size_t next_pos = pos;
+
+        while (next_pos < plen && expanded[next_pos] == '/') {
+            next_pos++;
+        }
+        if (next_pos >= plen) {
+            break;
+        }
+        while (next_pos < plen && expanded[next_pos] != '/') {
+            next_pos++;
+        }
+
+        memcpy(cur, expanded, next_pos);
+        cur[next_pos] = '\0';
+        if (lstat(cur, &st) == 0 && S_ISLNK(st.st_mode)) {
+            if (realpath(cur, resolved) == NULL) {
+                return UTILITY_ERR_SEC_SYMLINK_ESCAPE;
+            }
+            if (strcmp(resolved, "/") == 0 || cfg_is_forbidden_system_root(resolved)) {
+                return UTILITY_ERR_SEC_SYMLINK_ESCAPE;
+            }
+        }
+        pos = next_pos;
+    }
+
+    return UTILITY_SUCCESS;
+}
+
+utility_error_t utility_tri_cfg_set_cli_root(
+    utility_tri_cfg_t *cfg,
+    const char *raw_root
+) {
+    char expanded[UTILITY_CFG_PATH_MAX];
+    struct stat st_root;
+    struct stat st_target;
+    utility_error_t rc;
+
+    if (!cfg || !raw_root) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    if (cfg->cfg_state == (utility_i32_t)UTILITY_STATE_FAULT) {
+        return UTILITY_ERR_SEC_FAULT_STATE;
+    }
+    if (cfg_check_safe_path_value(raw_root) != 0) {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+    if (cfg_has_dotdot_segment(raw_root)) {
+        return UTILITY_ERR_SEC_TRAVERSAL;
+    }
+
+    rc = utility_tri_cfg_expand_path(raw_root, expanded, sizeof(expanded));
+    if (rc != UTILITY_SUCCESS) {
+        return rc;
+    }
+    if (expanded[0] != '/' || cfg_has_ctrl_bytes(expanded)) {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+    if (cfg_has_dotdot_segment(expanded)) {
+        return UTILITY_ERR_SEC_TRAVERSAL;
+    }
+
+    if (strcmp(expanded, "/") == 0) {
+        /* Live-root "/" writes remain hard-gated by utility_tri_cfg_check_live_root() */
+        cfg_copy_str(cfg->target_root, sizeof(cfg->target_root), "/");
+        cfg_copy_str(cfg->install_dir, sizeof(cfg->install_dir), "/");
+        return UTILITY_SUCCESS;
+    }
+
+    if (cfg_is_forbidden_system_root(expanded)) {
+        return UTILITY_ERR_SEC_TRAVERSAL;
+    }
+
+    rc = cfg_audit_cli_root_symlinks(expanded);
+    if (rc != UTILITY_SUCCESS) {
+        return rc;
+    }
+
+    /* Block disguised live-root alias (e.g. symlink or bind pointing to host "/") */
+    if (stat("/", &st_root) == 0 && stat(expanded, &st_target) == 0) {
+        if (st_target.st_dev == st_root.st_dev && st_target.st_ino == st_root.st_ino) {
+            return UTILITY_ERR_SEC_SYMLINK_ESCAPE;
+        }
+    }
+
+    cfg_copy_str(cfg->target_root, sizeof(cfg->target_root), expanded);
+    cfg_copy_str(cfg->install_dir, sizeof(cfg->install_dir), expanded);
     return UTILITY_SUCCESS;
 }

@@ -11,6 +11,7 @@
 #define UTILITY_TRI_PKG_INTERNAL_H
 
 #include "utility_tri_pkg.h"
+#include "utility_resolver.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,6 +28,23 @@ utility_error_t utility_tri_pkg_write_binary_stores(
     const utility_repo_paths_t *paths,
     utility_pkg_record_t *records,
     size_t count
+);
+
+/*
+ * Lockstep deduplicating binary store writer:
+ * Deduplicates multi-arch / multi-version repo rows using winning arch match +
+ * utility_tri_vercmp_ex(), sorts with unsigned-byte order, and atomically writes
+ * pkginfo.bin, autocomplete.bin, and pkgdeps.bin (when dep_inputs != NULL)
+ * with matching record counts and distro_id stamps.
+ */
+utility_error_t utility_tri_pkg_write_binary_stores_ex(
+    const utility_repo_paths_t *paths,
+    utility_distro_id_t distro,
+    const char *target_arch,
+    utility_pkg_record_t *records,
+    utility_pkgdep_input_t *dep_inputs,
+    size_t count,
+    uint32_t *out_unique_count
 );
 
 /* Atomic installed package binary-neutral LE store upsert & delete */
@@ -47,6 +65,11 @@ const char *utility_tri_pkg_norm_arch(const char *arch);
 extern const utility_tri_repo_ops_t g_utility_tri_deb_ops;
 extern const utility_tri_repo_ops_t g_utility_tri_rpm_ops;
 extern const utility_tri_repo_ops_t g_utility_tri_alpm_ops;
+
+/* Hardened Status-Returning Backend Version Comparators (zero heap, pure ASCII) */
+utility_error_t utility_tri_pkg_deb_vercmp_ex(const char *v1, const char *v2, int *out_cmp);
+utility_error_t utility_tri_pkg_alpm_vercmp_ex(const char *v1, const char *v2, int *out_cmp);
+utility_error_t utility_tri_pkg_rpm_vercmp_ex(const char *v1, const char *v2, int *out_cmp);
 
 /* Legacy Backend Interfaces */
 utility_error_t utility_tri_pkg_deb_inspect(const char *filepath);

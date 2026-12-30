@@ -16,6 +16,7 @@
 #include "utility_utilities.h"
 #include "utility_package.h"
 #include "utility_defensive.h"
+#include "utility_tri_pkg.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -312,7 +313,16 @@ int utility_hash_add_package(utility_hash_table_t *table, const PkgInfo *pkg_inf
         utility_hash_node_t *curr = table->buckets[index];
         while (curr) {
             if (curr->data.package_name && strcmp(curr->data.package_name, pkg_info->package_name) == 0) {
-                if (curr->data.version && (!pkg_info->version || utility_util_compare_versions(pkg_info->version, curr->data.version) < 0)) {
+                int vcmp = 0;
+                int keep_existing = 0;
+                if (curr->data.version) {
+                    if (!pkg_info->version) {
+                        keep_existing = 1;
+                    } else if (utility_tri_vercmp_ex(UTILITY_DISTRO_DEBIAN, pkg_info->version, curr->data.version, &vcmp) != UTILITY_SUCCESS || vcmp < 0) {
+                        keep_existing = 1;
+                    }
+                }
+                if (keep_existing) {
                     utility_util_log_verbose("Package '%s' in hash table already has version '%s' >= '%s', keeping existing.\n",
                                              pkg_info->package_name, curr->data.version, pkg_info->version ? pkg_info->version : "(none)");
                     return 0;

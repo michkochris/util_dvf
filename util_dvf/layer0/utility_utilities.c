@@ -15,6 +15,7 @@
 #include "utility_portable.h"
 #include "utility_utilities.h"
 #include "utility_defensive.h"
+#include "utility_tri_pkg.h"
 #ifdef ENABLE_CPP_FFI
 #include "runepkg_ffi.h"
 #endif
@@ -197,109 +198,17 @@ char *utility_util_concat_path(const char *dir, const char *file) {
     return utility_secure_path_concat(dir, file);
 }
 
-/* --- Version Comparison (C89) --- */
-
-/* Debian character weights: ~ < (nothing) < letters < non-letters */
-static int vercmp_weight(int c) {
-    unsigned char uc = (unsigned char)c;
-    if (c == '~') return -1;
-    if (c == 0) return 0;
-    if (!isdigit(uc) && !isalpha(uc)) return (int)uc + 256;
-    return (int)uc;
-}
-
-/* Helper: Compare two version parts using Debian collation rules */
-static int compare_collation(const char *a, const char *b) {
-    const char *pa = a ? a : "";
-    const char *pb = b ? b : "";
-
-    while (*pa || *pb) {
-        /* Lexical part (up to first digit) */
-        while ((*pa && !isdigit((unsigned char)*pa)) || (*pb && !isdigit((unsigned char)*pb))) {
-            int wa = vercmp_weight((*pa && !isdigit((unsigned char)*pa)) ? (unsigned char)*pa : 0);
-            int wb = vercmp_weight((*pb && !isdigit((unsigned char)*pb)) ? (unsigned char)*pb : 0);
-            if (wa != wb) return (wa < wb) ? -1 : 1;
-            if (*pa && !isdigit((unsigned char)*pa)) pa++;
-            if (*pb && !isdigit((unsigned char)*pb)) pb++;
-        }
-
-        /* Numerical part */
-        if ((*pa && isdigit((unsigned char)*pa)) || (*pb && isdigit((unsigned char)*pb))) {
-            size_t len_a, len_b;
-            const char *start_a, *start_b;
-
-            while (*pa == '0') pa++;
-            while (*pb == '0') pb++;
-
-            start_a = pa;
-            while (*pa && isdigit((unsigned char)*pa)) pa++;
-
-            start_b = pb;
-            while (*pb && isdigit((unsigned char)*pb)) pb++;
-
-            len_a = (size_t)(pa - start_a);
-            len_b = (size_t)(pb - start_b);
-            if (len_a < len_b) return -1;
-            if (len_a > len_b) return 1;
-            {
-                int cmp = strncmp(start_a, start_b, len_a);
-                if (cmp != 0) return cmp;
-            }
-        }
-    }
-    return 0;
-}
-
-/* Parse version into epoch, upstream, revision */
-static void parse_version(const char *version, long *epoch, char *upstream, char *revision) {
-    char *colon;
-    char *dash;
-
-    *epoch = 0;
-    utility_secure_strcpy(upstream, 256, version ? version : "");
-    revision[0] = '\0';
-
-    colon = strchr(upstream, ':');
-    if (colon) {
-        char *endptr = NULL;
-        long parsed_epoch;
-
-        *colon = '\0';
-        errno = 0;
-        if (upstream[0] != '\0') {
-            parsed_epoch = strtol(upstream, &endptr, 10);
-            if (errno == 0 && endptr != upstream && *endptr == '\0' && parsed_epoch >= 0) {
-                *epoch = parsed_epoch;
-            }
-        }
-        memmove(upstream, colon + 1, strlen(colon + 1) + 1);
-    }
-
-    dash = strrchr(upstream, '-');
-    if (dash) {
-        utility_secure_strcpy(revision, 256, dash + 1);
-        *dash = '\0';
-    }
-}
+/* --- Version Comparison (Delegated to Hardened Layer 0 Comparator) --- */
 
 int utility_util_compare_versions(const char *v1, const char *v2) {
-    long epoch1, epoch2;
-    char up1[256], up2[256], rev1[256], rev2[256];
-    int cmp;
-
-    if (!v1 || !v2) return v1 ? 1 : (v2 ? -1 : 0);
-    if (strcmp(v1, v2) == 0) return 0;
-
-    parse_version(v1, &epoch1, up1, rev1);
-    parse_version(v2, &epoch2, up2, rev2);
-
-    if (epoch1 < epoch2) return -1;
-    if (epoch1 > epoch2) return 1;
-
-    cmp = compare_collation(up1, up2);
-    if (cmp != 0) return cmp;
-
-    return compare_collation(rev1, rev2);
+    int cmp = 0;
+    if (!v1 && !v2) return 0;
+    if (!v1) return -1;
+    if (!v2) return 1;
+    if (utility_tri_vercmp_ex(UTILITY_DISTRO_DEBIAN, v1, v2, &cmp) != UTILITY_SUCCESS) {
+        return 0;
+    }
+    return cmp;
 }
 
 /* --- utility_tri_pkg_dep_t Parsing (C89) --- */
@@ -358,7 +267,10 @@ int utility_util_check_version_constraint(const char *installed_version, const c
     utility_secure_strcpy(ver, sizeof(ver), cons_trim + op_len);
     ver_trim = utility_util_trim_whitespace(ver);
 
-    cmp = utility_util_compare_versions(installed_version, ver_trim);
+    if (utility_tri_vercmp_ex(UTILITY_DISTRO_DEBIAN, installed_version, ver_trim, &cmp) != UTILITY_SUCCESS) {
+        free(cons);
+        return -1;
+    }
 
     if (strcmp(op, ">=") == 0) result = (cmp >= 0);
     else if (strcmp(op, "<=") == 0) result = (cmp <= 0);

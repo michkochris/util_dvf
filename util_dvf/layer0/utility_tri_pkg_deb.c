@@ -22,7 +22,6 @@
 #include "utility_submatter.h"
 #include "utility_exomatter.h"
 #include "utility_rawmatter.h"
-#include <ctype.h>
 #include <time.h>
 
 static void deb_copy_field(char *dst, size_t dst_sz, const char *src) {
@@ -60,26 +59,135 @@ static int deb_append_str(char *dst, size_t cap, size_t *pos, const char *src) {
 /* --- Streaming Debian Packages Stanza Parser --- */
 
 typedef struct {
-    utility_pkg_record_t *records;
-    size_t                count;
-    size_t                cap;
-    utility_pkg_record_t  cur;
-    int                   in_stanza;
-    int                   oom;
+    char  *data;
+    size_t len;
+    size_t cap;
+} deb_dyn_buf_t;
+
+static int deb_dyn_append(deb_dyn_buf_t *b, const char *s, size_t n) {
+    if (!b || (!s && n > 0U)) {
+        return -1;
+    }
+    if (n == 0U) {
+        return 0;
+    }
+    if (b->len + n + 1U > b->cap) {
+        size_t ncap = (b->cap == 0U) ? 128U : (b->cap * 2U);
+        char *nb;
+        while (ncap < b->len + n + 1U) {
+            if (ncap > (size_t)(16UL * 1024UL * 1024UL)) {
+                return -1;
+            }
+            ncap *= 2U;
+        }
+        nb = (char *)realloc(b->data, ncap);
+        if (!nb) {
+            return -1;
+        }
+        b->data = nb;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return 0;
+}
+
+static int deb_dyn_append_csv_items(deb_dyn_buf_t *b, const char *val) {
+    const char *p = val;
+    if (!b || !val) {
+        return 0;
+    }
+    while (*p != '\0') {
+        const char *seg_start;
+        const char *seg_end;
+        size_t seg_len;
+        while (*p == ' ' || *p == '\t' || *p == ',') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        seg_start = p;
+        while (*p != '\0' && *p != ',') {
+            p++;
+        }
+        seg_end = p;
+        while (seg_end > seg_start && (seg_end[-1] == ' ' || seg_end[-1] == '\t')) {
+            seg_end--;
+        }
+        seg_len = (size_t)(seg_end - seg_start);
+        if (seg_len > 0U) {
+            if (b->len > 0U) {
+                char sep = UTILITY_PKGDEPS_DELIM;
+                if (deb_dyn_append(b, &sep, 1U) != 0) {
+                    return -1;
+                }
+            }
+            if (deb_dyn_append(b, seg_start, seg_len) != 0) {
+                return -1;
+            }
+        }
+        if (*p == ',') {
+            p++;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    utility_pkg_record_t   *records;
+    utility_pkgdep_input_t *dep_inputs;
+    char                  **owned_deps;
+    char                  **owned_provs;
+    size_t                  count;
+    size_t                  cap;
+    utility_pkg_record_t    cur;
+    deb_dyn_buf_t           cur_deps;
+    deb_dyn_buf_t           cur_provs;
+    uint32_t                cur_flags;
+    int                     active_list; /* 0=none, 1=deps, 2=provides */
+    int                     in_stanza;
+    int                     oom;
 } deb_stanza_parser_t;
+
+static void deb_stanza_parser_free(deb_stanza_parser_t *p) {
+    size_t i;
+    if (!p) {
+        return;
+    }
+    for (i = 0U; i < p->count; i++) {
+        if (p->owned_deps) free(p->owned_deps[i]);
+        if (p->owned_provs) free(p->owned_provs[i]);
+    }
+    free(p->owned_deps);
+    free(p->owned_provs);
+    free(p->dep_inputs);
+    free(p->records);
+    free(p->cur_deps.data);
+    free(p->cur_provs.data);
+    memset(p, 0, sizeof(*p));
+}
 
 static int deb_stanza_flush(deb_stanza_parser_t *p) {
     if (!p->in_stanza) {
         return 0;
     }
     p->in_stanza = 0;
+    p->active_list = 0;
     if (p->cur.name[0] == '\0') {
         memset(&p->cur, 0, sizeof(p->cur));
+        p->cur_deps.len = 0U;
+        p->cur_provs.len = 0U;
+        p->cur_flags = 0U;
         return 0;
     }
     if (p->count == p->cap) {
-        size_t new_cap = (p->cap == 0) ? 64 : (p->cap * 2);
+        size_t new_cap = (p->cap == 0U) ? 64U : (p->cap * 2U);
         utility_pkg_record_t *nr;
+        utility_pkgdep_input_t *nd;
+        char **od;
+        char **op;
         if (new_cap > 500000U) {
             p->oom = 1;
             return -1;
@@ -90,28 +198,99 @@ static int deb_stanza_flush(deb_stanza_parser_t *p) {
             return -1;
         }
         p->records = nr;
+        nd = (utility_pkgdep_input_t *)realloc(p->dep_inputs, new_cap * sizeof(utility_pkgdep_input_t));
+        if (!nd) {
+            p->oom = 1;
+            return -1;
+        }
+        p->dep_inputs = nd;
+        od = (char **)realloc(p->owned_deps, new_cap * sizeof(char *));
+        if (!od) {
+            p->oom = 1;
+            return -1;
+        }
+        p->owned_deps = od;
+        op = (char **)realloc(p->owned_provs, new_cap * sizeof(char *));
+        if (!op) {
+            p->oom = 1;
+            return -1;
+        }
+        p->owned_provs = op;
         p->cap = new_cap;
+        {
+            size_t k;
+            for (k = 0U; k < p->count; k++) {
+                p->dep_inputs[k].name = p->records[k].name;
+            }
+        }
     }
-    p->records[p->count++] = p->cur;
+
+    p->records[p->count] = p->cur;
+    p->owned_deps[p->count] = NULL;
+    p->owned_provs[p->count] = NULL;
+
+    if (p->cur_deps.len > 0U) {
+        char *dcopy = (char *)malloc(p->cur_deps.len + 1U);
+        if (!dcopy) {
+            p->oom = 1;
+            return -1;
+        }
+        memcpy(dcopy, p->cur_deps.data, p->cur_deps.len + 1U);
+        p->owned_deps[p->count] = dcopy;
+    }
+    if (p->cur_provs.len > 0U) {
+        char *pcopy = (char *)malloc(p->cur_provs.len + 1U);
+        if (!pcopy) {
+            free(p->owned_deps[p->count]);
+            p->owned_deps[p->count] = NULL;
+            p->oom = 1;
+            return -1;
+        }
+        memcpy(pcopy, p->cur_provs.data, p->cur_provs.len + 1U);
+        p->owned_provs[p->count] = pcopy;
+    }
+
+    memset(&p->dep_inputs[p->count], 0, sizeof(p->dep_inputs[p->count]));
+    p->dep_inputs[p->count].name = p->records[p->count].name;
+    p->dep_inputs[p->count].deps_packed = p->owned_deps[p->count];
+    p->dep_inputs[p->count].provides_packed = p->owned_provs[p->count];
+    p->dep_inputs[p->count].flags = p->cur_flags;
+    p->count++;
+
     memset(&p->cur, 0, sizeof(p->cur));
+    p->cur_deps.len = 0U;
+    p->cur_provs.len = 0U;
+    p->cur_flags = 0U;
     return 0;
 }
 
 static int deb_on_packages_line(const char *line, size_t len, void *ctx) {
     deb_stanza_parser_t *p = (deb_stanza_parser_t *)ctx;
 
-    if (line == NULL && len == 0) {
+    if (line == NULL && len == 0U) {
         return deb_stanza_flush(p);
     }
-    if (len == 0) {
+    if (len == 0U) {
         return deb_stanza_flush(p);
     }
-    /* Ignore RFC 822 folded continuation lines */
+    /* Support RFC 822 folded continuation lines for Pre-Depends / Depends / Provides */
     if (line[0] == ' ' || line[0] == '\t') {
+        if (p->active_list == 1) {
+            if (deb_dyn_append_csv_items(&p->cur_deps, line) != 0) {
+                p->oom = 1;
+                return -1;
+            }
+        } else if (p->active_list == 2) {
+            if (deb_dyn_append_csv_items(&p->cur_provs, line) != 0) {
+                p->oom = 1;
+                return -1;
+            }
+        }
         return 0;
     }
 
     p->in_stanza = 1;
+    p->active_list = 0;
     if (strncmp(line, "Package:", 8) == 0) {
         deb_copy_field(p->cur.name, sizeof(p->cur.name), line + 8);
     } else if (strncmp(line, "Version:", 8) == 0) {
@@ -131,6 +310,31 @@ static int deb_on_packages_line(const char *line, size_t len, void *ctx) {
             s++;
         }
         p->cur.size = val;
+    } else if (strncmp(line, "Pre-Depends:", 12) == 0) {
+        p->cur_flags |= UTILITY_PKGDEP_FLAG_HAS_PREDEP;
+        p->active_list = 1;
+        if (deb_dyn_append_csv_items(&p->cur_deps, line + 12) != 0) {
+            p->oom = 1;
+            return -1;
+        }
+    } else if (strncmp(line, "Depends:", 8) == 0) {
+        p->active_list = 1;
+        if (deb_dyn_append_csv_items(&p->cur_deps, line + 8) != 0) {
+            p->oom = 1;
+            return -1;
+        }
+    } else if (strncmp(line, "Provides:", 9) == 0) {
+        p->active_list = 2;
+        if (deb_dyn_append_csv_items(&p->cur_provs, line + 9) != 0) {
+            p->oom = 1;
+            return -1;
+        }
+    } else if (strncmp(line, "Essential:", 10) == 0) {
+        char ebuf[16];
+        deb_copy_field(ebuf, sizeof(ebuf), line + 10);
+        if (strcmp(ebuf, "yes") == 0) {
+            p->cur_flags |= UTILITY_PKGDEP_FLAG_ESSENTIAL;
+        }
     }
     return 0;
 }
@@ -148,6 +352,7 @@ static utility_error_t deb_index_from_file(
     utility_stream_t in_s;
     utility_raw_fd_ctx_t fd_ctx;
     int fd;
+    uint32_t uniq_count = 0U;
     utility_error_t rc;
 
     if (out_pkg_count) *out_pkg_count = 0;
@@ -186,15 +391,24 @@ static utility_error_t deb_index_from_file(
     utility_decomp_sink_destroy(&decomp_sink);
 
     if (rc != UTILITY_SUCCESS || parser.oom) {
-        free(parser.records);
-        return parser.oom ? UTILITY_ERROR_MEMORY_ALLOCATION : rc;
+        int was_oom = parser.oom;
+        deb_stanza_parser_free(&parser);
+        return was_oom ? UTILITY_ERROR_MEMORY_ALLOCATION : rc;
     }
 
-    rc = utility_tri_pkg_write_binary_stores(&paths, parser.records, parser.count);
+    rc = utility_tri_pkg_write_binary_stores_ex(
+        &paths,
+        UTILITY_DISTRO_DEBIAN,
+        cfg->arch,
+        parser.records,
+        parser.dep_inputs,
+        parser.count,
+        &uniq_count
+    );
     if (rc == UTILITY_SUCCESS && out_pkg_count) {
-        *out_pkg_count = (uint32_t)parser.count;
+        *out_pkg_count = uniq_count;
     }
-    free(parser.records);
+    deb_stanza_parser_free(&parser);
     return rc;
 }
 
@@ -288,15 +502,24 @@ static utility_error_t deb_sync_index(
         utility_decomp_sink_destroy(&decomp_sink);
 
         if (rc == UTILITY_SUCCESS && resp.status_code == 200 && !parser.oom) {
-            rc = utility_tri_pkg_write_binary_stores(&paths, parser.records, parser.count);
+            uint32_t uniq_count = 0U;
+            rc = utility_tri_pkg_write_binary_stores_ex(
+                &paths,
+                UTILITY_DISTRO_DEBIAN,
+                cfg->arch,
+                parser.records,
+                parser.dep_inputs,
+                parser.count,
+                &uniq_count
+            );
             if (rc == UTILITY_SUCCESS && out_pkg_count) {
-                *out_pkg_count = (uint32_t)parser.count;
+                *out_pkg_count = uniq_count;
             }
-            free(parser.records);
+            deb_stanza_parser_free(&parser);
             utility_net_session_destroy(session);
             return rc;
         }
-        free(parser.records);
+        deb_stanza_parser_free(&parser);
     }
 
     utility_net_session_destroy(session);
@@ -1175,118 +1398,201 @@ utility_error_t utility_tri_pkg_deb_extract(const char *filepath, const char *de
     return deb_install_primitive(&cfg, filepath, NULL, NULL);
 }
 
-static int deb_char_order(int c) {
-    if (c == '~') return -1;
-    if (c == '\0' || isdigit(c)) return 0;
-    if (isalpha(c)) return c;
-    return c + 256;
+static int deb_is_digit(unsigned char c) {
+    return (c >= (unsigned char)'0' && c <= (unsigned char)'9') ? 1 : 0;
 }
 
-static int deb_vercmp_part(const char *a, const char *b) {
-    if (!a) a = "";
-    if (!b) b = "";
+static int deb_is_alpha(unsigned char c) {
+    return ((c >= (unsigned char)'A' && c <= (unsigned char)'Z') ||
+            (c >= (unsigned char)'a' && c <= (unsigned char)'z')) ? 1 : 0;
+}
 
-    while (*a != '\0' || *b != '\0') {
-        int first_diff = 0;
+static int deb_char_order(unsigned char c, int at_end) {
+    if (at_end) return 0;
+    if (c == (unsigned char)'~') return -1;
+    if (deb_is_digit(c)) return 0;
+    if (deb_is_alpha(c)) return (int)c;
+    return (int)c + 256;
+}
 
-        while ((*a != '\0' && !isdigit((unsigned char)*a)) ||
-               (*b != '\0' && !isdigit((unsigned char)*b))) {
-            int ac = deb_char_order((unsigned char)*a);
-            int bc = deb_char_order((unsigned char)*b);
+static utility_error_t deb_bounded_len(const char *s, size_t max_len, size_t *out_len) {
+    size_t n = 0U;
+    if (!s || !out_len) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    while (n <= max_len && s[n] != '\0') {
+        n++;
+    }
+    if (n > max_len) {
+        return UTILITY_ERROR_SIZE_LIMIT;
+    }
+    *out_len = n;
+    return UTILITY_SUCCESS;
+}
+
+static int deb_vercmp_slice(const char *a, size_t alen, const char *b, size_t blen) {
+    const char *ae = a + alen;
+    const char *be = b + blen;
+
+    while (a < ae || b < be) {
+        const char *sa;
+        const char *sb;
+        size_t la;
+        size_t lb;
+
+        while ((a < ae && !deb_is_digit((unsigned char)*a)) ||
+               (b < be && !deb_is_digit((unsigned char)*b))) {
+            int ac = deb_char_order((a < ae) ? (unsigned char)*a : (unsigned char)0U, (a >= ae) ? 1 : 0);
+            int bc = deb_char_order((b < be) ? (unsigned char)*b : (unsigned char)0U, (b >= be) ? 1 : 0);
             if (ac != bc) {
                 return (ac < bc) ? -1 : 1;
             }
-            if (*a != '\0') a++;
-            if (*b != '\0') b++;
+            if (a < ae) a++;
+            if (b < be) b++;
         }
 
-        while (*a == '0') a++;
-        while (*b == '0') b++;
+        while (a < ae && *a == '0') a++;
+        while (b < be && *b == '0') b++;
 
-        while (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
-            if (first_diff == 0) {
-                first_diff = (int)(unsigned char)*a - (int)(unsigned char)*b;
+        sa = a;
+        sb = b;
+        while (a < ae && deb_is_digit((unsigned char)*a)) a++;
+        while (b < be && deb_is_digit((unsigned char)*b)) b++;
+
+        la = (size_t)(a - sa);
+        lb = (size_t)(b - sb);
+        if (la != lb) {
+            return (la < lb) ? -1 : 1;
+        }
+        if (la > 0U) {
+            int mc = memcmp(sa, sb, la);
+            if (mc != 0) {
+                return (mc < 0) ? -1 : 1;
             }
-            a++;
-            b++;
         }
-        if (isdigit((unsigned char)*a)) return 1;
-        if (isdigit((unsigned char)*b)) return -1;
-        if (first_diff != 0) return (first_diff < 0) ? -1 : 1;
     }
     return 0;
 }
 
-static void deb_split_version(
+static utility_error_t deb_split_version_ex(
     const char *v,
-    uint64_t *out_epoch,
-    char *out_up,
-    size_t up_sz,
-    char *out_rev,
-    size_t rev_sz
+    utility_u64_t *out_epoch,
+    const char **out_up,
+    size_t *out_up_len,
+    const char **out_rev,
+    size_t *out_rev_len
 ) {
-    const char *p = v ? v : "";
+    const utility_u64_t k_u64_max = UTILITY_U64_C(0xFFFFFFFFU, 0xFFFFFFFFU);
+    size_t total_len = 0U;
+    utility_error_t err;
+    const char *p;
+    const char *end;
     const char *colon;
-    const char *dash;
-    size_t ulen;
+    const char *dash = NULL;
+    const char *scan;
 
-    *out_epoch = 0U;
-    out_up[0] = '\0';
-    out_rev[0] = '\0';
+    err = deb_bounded_len(v, UTILITY_PKG_VER_MAX_INPUT, &total_len);
+    if (err != UTILITY_SUCCESS) {
+        return err;
+    }
 
-    colon = strchr(p, ':');
-    if (colon && colon > p) {
-        const char *q = p;
-        int all_digits = 1;
-        while (q < colon) {
-            if (!isdigit((unsigned char)*q)) {
-                all_digits = 0;
-                break;
-            }
-            q++;
+    *out_epoch = (utility_u64_t)0U;
+    p = v;
+    end = v + total_len;
+
+    colon = (const char *)memchr(p, ':', (size_t)(end - p));
+    if (colon != NULL) {
+        const char *q;
+        utility_u64_t ep = (utility_u64_t)0U;
+        if (colon == p) {
+            return UTILITY_ERROR_INVALID_INPUT;
         }
-        if (all_digits) {
-            uint64_t ep = 0U;
-            q = p;
-            while (q < colon) {
-                ep = ep * 10U + (uint64_t)(unsigned char)(*q - '0');
-                q++;
+        for (q = p; q < colon; q++) {
+            unsigned int digit;
+            if (!deb_is_digit((unsigned char)*q)) {
+                return UTILITY_ERROR_INVALID_INPUT;
             }
-            *out_epoch = ep;
-            p = colon + 1;
+            digit = (unsigned int)((unsigned char)*q - (unsigned char)'0');
+            if (ep > (k_u64_max - (utility_u64_t)digit) / (utility_u64_t)10U) {
+                return UTILITY_ERR_SEC_OVERFLOW;
+            }
+            ep = ep * (utility_u64_t)10U + (utility_u64_t)digit;
+        }
+        *out_epoch = ep;
+        p = colon + 1;
+    }
+
+    /* Split upstream_version and debian_revision on the LAST '-' */
+    for (scan = end; scan > p; scan--) {
+        if (scan[-1] == '-') {
+            dash = scan - 1;
+            break;
         }
     }
 
-    dash = strrchr(p, '-');
-    if (dash) {
-        ulen = (size_t)(dash - p);
-        if (ulen >= up_sz) ulen = up_sz - 1U;
-        memcpy(out_up, p, ulen);
-        out_up[ulen] = '\0';
-        deb_copy_field(out_rev, rev_sz, dash + 1);
+    if (dash != NULL) {
+        *out_up = p;
+        *out_up_len = (size_t)(dash - p);
+        *out_rev = dash + 1;
+        *out_rev_len = (size_t)(end - (dash + 1));
     } else {
-        deb_copy_field(out_up, up_sz, p);
+        *out_up = p;
+        *out_up_len = (size_t)(end - p);
+        /* Omitted debian_revision compares as empty slice (equivalent to 0, > ~) */
+        *out_rev = end;
+        *out_rev_len = 0U;
     }
+    return UTILITY_SUCCESS;
+}
+
+utility_error_t utility_tri_pkg_deb_vercmp_ex(const char *a, const char *b, int *out_cmp) {
+    utility_u64_t e1 = (utility_u64_t)0U;
+    utility_u64_t e2 = (utility_u64_t)0U;
+    const char *up1 = NULL;
+    const char *up2 = NULL;
+    const char *rev1 = NULL;
+    const char *rev2 = NULL;
+    size_t up1_len = 0U;
+    size_t up2_len = 0U;
+    size_t rev1_len = 0U;
+    size_t rev2_len = 0U;
+    utility_error_t err;
+    int cmp;
+
+    if (!a || !b || !out_cmp) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    *out_cmp = 0;
+
+    err = deb_split_version_ex(a, &e1, &up1, &up1_len, &rev1, &rev1_len);
+    if (err != UTILITY_SUCCESS) {
+        return err;
+    }
+    err = deb_split_version_ex(b, &e2, &up2, &up2_len, &rev2, &rev2_len);
+    if (err != UTILITY_SUCCESS) {
+        return err;
+    }
+
+    if (e1 != e2) {
+        *out_cmp = (e1 < e2) ? -1 : 1;
+        return UTILITY_SUCCESS;
+    }
+    cmp = deb_vercmp_slice(up1, up1_len, up2, up2_len);
+    if (cmp != 0) {
+        *out_cmp = cmp;
+        return UTILITY_SUCCESS;
+    }
+    *out_cmp = deb_vercmp_slice(rev1, rev1_len, rev2, rev2_len);
+    return UTILITY_SUCCESS;
 }
 
 int utility_tri_pkg_deb_vercmp(const char *a, const char *b) {
-    uint64_t e1 = 0U;
-    uint64_t e2 = 0U;
-    char up1[UTILITY_PKG_VER_MAX];
-    char up2[UTILITY_PKG_VER_MAX];
-    char rev1[UTILITY_PKG_VER_MAX];
-    char rev2[UTILITY_PKG_VER_MAX];
-    int cmp;
-
-    deb_split_version(a, &e1, up1, sizeof(up1), rev1, sizeof(rev1));
-    deb_split_version(b, &e2, up2, sizeof(up2), rev2, sizeof(rev2));
-
-    if (e1 != e2) {
-        return (e1 < e2) ? -1 : 1;
+    int cmp = 0;
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    if (utility_tri_pkg_deb_vercmp_ex(a, b, &cmp) != UTILITY_SUCCESS) {
+        return 0;
     }
-    cmp = deb_vercmp_part(up1, up2);
-    if (cmp != 0) {
-        return cmp;
-    }
-    return deb_vercmp_part(rev1, rev2);
+    return cmp;
 }

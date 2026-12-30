@@ -23,7 +23,8 @@ extern "C" {
 typedef struct {
     const char *sysroot;     /* Optional sysroot jail applied to applet paths */
     uint64_t    max_bytes;   /* Optional stream/copy bomb limit (0 = unlimited) */
-    int         verbose;
+    int32_t     verbose;
+    int32_t     reserved;
 } utility_nullmatter_ctx_t;
 
 typedef int (*utility_applet_fn)(

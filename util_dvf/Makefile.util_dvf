@@ -22,22 +22,41 @@ PREFIX     ?= /usr/local
 DESTDIR    ?=
 ETCDIR     ?= /etc
 
+# --- DUAL TOOLCHAIN AUTO-DETECTION (GCC DEFAULT <-> CLANG NOS) ---
 ifeq ($(TOOLCHAIN),auto)
-  ifneq ($(shell command -v clang 2>/dev/null),)
-    EFFECTIVE_TOOLCHAIN := clang
+  ifneq ($(filter undefined default,$(origin CC)),)
+    ifneq ($(shell command -v gcc 2>/dev/null),)
+      EFFECTIVE_TOOLCHAIN := gcc
+    else ifneq ($(shell command -v clang 2>/dev/null),)
+      EFFECTIVE_TOOLCHAIN := clang
+    else
+      EFFECTIVE_TOOLCHAIN := gcc
+    endif
   else
-    EFFECTIVE_TOOLCHAIN := gcc
+    ifneq ($(findstring clang,$(CC))$(findstring clang,$(shell $(CC) --version 2>/dev/null)),)
+      EFFECTIVE_TOOLCHAIN := clang
+    else
+      EFFECTIVE_TOOLCHAIN := gcc
+    endif
   endif
 else
   EFFECTIVE_TOOLCHAIN := $(TOOLCHAIN)
 endif
 
 ifeq ($(EFFECTIVE_TOOLCHAIN),clang)
-  CC     ?= clang
+  ifneq ($(filter undefined default,$(origin CC)),)
+    CC := clang
+  else ifeq ($(TOOLCHAIN),clang)
+    CC := clang
+  endif
   AR     := $(if $(shell command -v llvm-ar 2>/dev/null),llvm-ar,ar)
   RANLIB := $(if $(shell command -v llvm-ranlib 2>/dev/null),llvm-ranlib,ranlib)
 else
-  CC     ?= gcc
+  ifneq ($(filter undefined default,$(origin CC)),)
+    CC := gcc
+  else ifeq ($(TOOLCHAIN),gcc)
+    CC := gcc
+  endif
   AR     := $(if $(shell command -v gcc-ar 2>/dev/null),gcc-ar,ar)
   RANLIB := $(if $(shell command -v gcc-ranlib 2>/dev/null),gcc-ranlib,ranlib)
 endif
@@ -52,9 +71,15 @@ endif
 # Auto-detect exported layer0/ directory or flat in-tree omnivault/ layout
 LAYER0_DIR := $(if $(wildcard layer0/utility_config.c),layer0,.)
 
-SQLITE3_AVAILABLE := $(shell pkg-config --exists sqlite3 2>/dev/null && echo 1 || (echo "int main(void){return 0;}" | $(CC) -x c - -lsqlite3 -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0))
+ifeq ($(STATIC),1)
+  SQLITE3_AVAILABLE := 0
+else
+  SQLITE3_AVAILABLE := $(shell pkg-config --exists sqlite3 2>/dev/null && echo 1 || (echo "int main(void){return 0;}" | $(CC) -x c - -lsqlite3 -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0))
+endif
 
-BASE_CFLAGS = -std=c89 -Wall -Wextra -Wpedantic -Werror -Wno-stringop-truncation -O2 -DNDEBUG \
+GCC_WARN_FLAGS := $(if $(filter gcc,$(EFFECTIVE_TOOLCHAIN))$(filter 1,$(STATIC)),-Wno-stringop-truncation,)
+
+BASE_CFLAGS = -std=c89 -Wall -Wextra -Wpedantic -Werror $(GCC_WARN_FLAGS) -O2 -DNDEBUG \
               -fno-semantic-interposition -D_GNU_SOURCE -D_XOPEN_SOURCE=700 \
               -DUTIL_DVF_STANDALONE_BUILD -I. -I$(LAYER0_DIR) $(STATIC_FLAGS)
 

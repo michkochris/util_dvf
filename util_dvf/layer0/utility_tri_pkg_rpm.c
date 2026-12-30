@@ -23,7 +23,6 @@
 #include "utility_digestion.h"
 #include "utility_fluxmatter.h"
 #include "utility_rawmatter.h"
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -288,15 +287,41 @@ static int rpm_normalize_sha256_hex(const char *src, char out_hex[65]) {
     return 0;
 }
 
+static int rpm_is_digit(unsigned char c) {
+    return (c >= (unsigned char)'0' && c <= (unsigned char)'9') ? 1 : 0;
+}
+
+static int rpm_is_alpha(unsigned char c) {
+    return ((c >= (unsigned char)'A' && c <= (unsigned char)'Z') ||
+            (c >= (unsigned char)'a' && c <= (unsigned char)'z')) ? 1 : 0;
+}
+
+static int rpm_is_alnum(unsigned char c) {
+    return (rpm_is_digit(c) || rpm_is_alpha(c)) ? 1 : 0;
+}
+
+static int rpm_is_space(unsigned char c) {
+    return (c == (unsigned char)' '  || c == (unsigned char)'\t' ||
+            c == (unsigned char)'\n' || c == (unsigned char)'\r' ||
+            c == (unsigned char)'\v' || c == (unsigned char)'\f') ? 1 : 0;
+}
+
+static unsigned char rpm_to_lower(unsigned char c) {
+    if (c >= (unsigned char)'A' && c <= (unsigned char)'Z') {
+        return (unsigned char)(c + ((unsigned char)'a' - (unsigned char)'A'));
+    }
+    return c;
+}
+
 static int rpm_hex_eq_ci(const char *a, const char *b) {
     size_t i;
     if (!a || !b) {
         return 0;
     }
     for (i = 0; i < 64U; i++) {
-        int ca = tolower((unsigned char)a[i]);
-        int cb = tolower((unsigned char)b[i]);
-        if (ca == '\0' || cb == '\0' || ca != cb) {
+        unsigned char ca = rpm_to_lower((unsigned char)a[i]);
+        unsigned char cb = rpm_to_lower((unsigned char)b[i]);
+        if (ca == 0U || cb == 0U || ca != cb) {
             return 0;
         }
     }
@@ -636,11 +661,26 @@ static utility_error_t rpm_parse_metadata_fd(int fd, rpm_parsed_meta_t *meta) {
  * 2. Authentic RPM EVR Version Comparator (epoch, ~ pre-release, ^ post-snap)
  * ========================================================================== */
 
-static int rpm_vercmp_segment(const char *a, const char *b) {
-    if (!a) a = "";
-    if (!b) b = "";
+static utility_error_t rpm_bounded_len(const char *s, size_t max_len, size_t *out_len) {
+    size_t n = 0U;
+    if (!s || !out_len) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    while (n <= max_len && s[n] != '\0') {
+        n++;
+    }
+    if (n > max_len) {
+        return UTILITY_ERROR_SIZE_LIMIT;
+    }
+    *out_len = n;
+    return UTILITY_SUCCESS;
+}
 
-    while (*a != '\0' || *b != '\0') {
+static int rpm_vercmp_slice(const char *a, size_t alen, const char *b, size_t blen) {
+    const char *ae = a + alen;
+    const char *be = b + blen;
+
+    while (a < ae || b < be) {
         const char *sa;
         const char *sb;
         size_t la;
@@ -648,26 +688,26 @@ static int rpm_vercmp_segment(const char *a, const char *b) {
         int is_num_a;
         int is_num_b;
 
-        while (*a != '\0' && !isalnum((unsigned char)*a) && *a != '~' && *a != '^') {
+        while (a < ae && !rpm_is_alnum((unsigned char)*a) && *a != '~' && *a != '^') {
             a++;
         }
-        while (*b != '\0' && !isalnum((unsigned char)*b) && *b != '~' && *b != '^') {
+        while (b < be && !rpm_is_alnum((unsigned char)*b) && *b != '~' && *b != '^') {
             b++;
         }
 
-        /* Tilde (~) sorts BEFORE everything, including end-of-string */
-        if (*a == '~' || *b == '~') {
-            if (*a != '~') return 1;
-            if (*b != '~') return -1;
+        /* Tilde (~) sorts BEFORE everything, including end-of-slice */
+        if ((a < ae && *a == '~') || (b < be && *b == '~')) {
+            if (a >= ae || *a != '~') return 1;
+            if (b >= be || *b != '~') return -1;
             a++;
             b++;
             continue;
         }
 
-        /* Caret (^) sorts AFTER end-of-string, BEFORE any other non-empty segment */
-        if (*a == '^' || *b == '^') {
-            if (*a == '\0') return -1;
-            if (*b == '\0') return 1;
+        /* Caret (^) sorts AFTER end-of-slice, BEFORE any other non-empty segment */
+        if ((a < ae && *a == '^') || (b < be && *b == '^')) {
+            if (a >= ae) return -1;
+            if (b >= be) return 1;
             if (*a != '^') return 1;
             if (*b != '^') return -1;
             a++;
@@ -675,24 +715,24 @@ static int rpm_vercmp_segment(const char *a, const char *b) {
             continue;
         }
 
-        if (*a == '\0' || *b == '\0') {
+        if (a >= ae || b >= be) {
             break;
         }
 
         sa = a;
         sb = b;
-        is_num_a = isdigit((unsigned char)*a) ? 1 : 0;
-        is_num_b = isdigit((unsigned char)*b) ? 1 : 0;
+        is_num_a = rpm_is_digit((unsigned char)*a) ? 1 : 0;
+        is_num_b = rpm_is_digit((unsigned char)*b) ? 1 : 0;
 
         if (is_num_a) {
-            while (*a != '\0' && isdigit((unsigned char)*a)) a++;
+            while (a < ae && rpm_is_digit((unsigned char)*a)) a++;
         } else {
-            while (*a != '\0' && isalpha((unsigned char)*a)) a++;
+            while (a < ae && rpm_is_alpha((unsigned char)*a)) a++;
         }
         if (is_num_b) {
-            while (*b != '\0' && isdigit((unsigned char)*b)) b++;
+            while (b < be && rpm_is_digit((unsigned char)*b)) b++;
         } else {
-            while (*b != '\0' && isalpha((unsigned char)*b)) b++;
+            while (b < be && rpm_is_alpha((unsigned char)*b)) b++;
         }
 
         /* Numeric segments always beat alphabetic segments in RPM */
@@ -708,7 +748,7 @@ static int rpm_vercmp_segment(const char *a, const char *b) {
             if (la != lb) {
                 return (la > lb) ? 1 : -1;
             }
-            if (la > 0) {
+            if (la > 0U) {
                 int c = memcmp(sa, sb, la);
                 if (c != 0) return (c < 0) ? -1 : 1;
             }
@@ -718,92 +758,149 @@ static int rpm_vercmp_segment(const char *a, const char *b) {
             la = (size_t)(a - sa);
             lb = (size_t)(b - sb);
             minl = (la < lb) ? la : lb;
-            c = memcmp(sa, sb, minl);
+            c = (minl > 0U) ? memcmp(sa, sb, minl) : 0;
             if (c != 0) return (c < 0) ? -1 : 1;
             if (la != lb) return (la > lb) ? 1 : -1;
         }
     }
 
-    if (*a == '\0' && *b == '\0') return 0;
-    return (*a != '\0') ? 1 : -1;
+    if (a >= ae && b >= be) return 0;
+    return (a < ae) ? 1 : -1;
 }
 
-static void rpm_split_evr(
+static utility_error_t rpm_split_evr_ex(
     const char *evr,
-    uint64_t *out_epoch,
-    char *out_ver,
-    size_t ver_sz,
-    char *out_rel,
-    size_t rel_sz,
+    utility_u64_t *out_epoch,
+    const char **out_ver,
+    size_t *out_ver_len,
+    const char **out_rel,
+    size_t *out_rel_len,
     int *out_has_rel
 ) {
-    const char *p = evr ? evr : "";
+    const utility_u64_t k_u64_max = UTILITY_U64_C(0xFFFFFFFFU, 0xFFFFFFFFU);
+    size_t total_len = 0U;
+    utility_error_t err;
+    const char *p;
+    const char *end;
     const char *colon;
-    const char *dash;
-    size_t vlen;
+    const char *dash = NULL;
+    const char *scan;
 
-    *out_epoch = 0;
-    out_ver[0] = '\0';
-    out_rel[0] = '\0';
+    err = rpm_bounded_len(evr, UTILITY_PKG_VER_MAX_INPUT, &total_len);
+    if (err != UTILITY_SUCCESS) {
+        return err;
+    }
+
+    *out_epoch = (utility_u64_t)0U;
     *out_has_rel = 0;
+    p = evr;
+    end = evr + total_len;
 
-    colon = strchr(p, ':');
-    if (colon) {
-        const char *q = p;
-        int all_digits = (colon > p) ? 1 : 0;
-        while (q < colon) {
-            if (!isdigit((unsigned char)*q)) {
-                all_digits = 0;
-                break;
-            }
-            q++;
+    colon = (const char *)memchr(p, ':', (size_t)(end - p));
+    if (colon != NULL) {
+        const char *q;
+        utility_u64_t ep = (utility_u64_t)0U;
+        if (colon == p) {
+            return UTILITY_ERROR_INVALID_INPUT;
         }
-        if (all_digits) {
-            uint64_t ep = 0;
-            q = p;
-            while (q < colon) {
-                ep = ep * 10U + (uint64_t)(*q - '0');
-                q++;
+        for (q = p; q < colon; q++) {
+            unsigned int digit;
+            if (!rpm_is_digit((unsigned char)*q)) {
+                return UTILITY_ERROR_INVALID_INPUT;
             }
-            *out_epoch = ep;
-            p = colon + 1;
+            digit = (unsigned int)((unsigned char)*q - (unsigned char)'0');
+            if (ep > (k_u64_max - (utility_u64_t)digit) / (utility_u64_t)10U) {
+                return UTILITY_ERR_SEC_OVERFLOW;
+            }
+            ep = ep * (utility_u64_t)10U + (utility_u64_t)digit;
+        }
+        *out_epoch = ep;
+        p = colon + 1;
+    }
+
+    for (scan = end; scan > p; scan--) {
+        if (scan[-1] == '-') {
+            dash = scan - 1;
+            break;
         }
     }
 
-    dash = strrchr(p, '-');
-    if (dash) {
-        vlen = (size_t)(dash - p);
-        if (vlen >= ver_sz) vlen = ver_sz - 1;
-        memcpy(out_ver, p, vlen);
-        out_ver[vlen] = '\0';
-        rpm_copy_field(out_rel, rel_sz, dash + 1);
+    if (dash != NULL) {
+        *out_ver = p;
+        *out_ver_len = (size_t)(dash - p);
+        *out_rel = dash + 1;
+        *out_rel_len = (size_t)(end - (dash + 1));
         *out_has_rel = 1;
     } else {
-        rpm_copy_field(out_ver, ver_sz, p);
+        *out_ver = p;
+        *out_ver_len = (size_t)(end - p);
+        *out_rel = end;
+        *out_rel_len = 0U;
     }
+    return UTILITY_SUCCESS;
+}
+
+utility_error_t utility_tri_pkg_rpm_vercmp_ex(const char *v1, const char *v2, int *out_cmp) {
+    utility_u64_t e1 = (utility_u64_t)0U;
+    utility_u64_t e2 = (utility_u64_t)0U;
+    const char *ver1 = NULL;
+    const char *ver2 = NULL;
+    const char *rel1 = NULL;
+    const char *rel2 = NULL;
+    size_t ver1_len = 0U;
+    size_t ver2_len = 0U;
+    size_t rel1_len = 0U;
+    size_t rel2_len = 0U;
+    int has_r1 = 0;
+    int has_r2 = 0;
+    utility_error_t err;
+    int cmp;
+
+    if (!v1 || !v2 || !out_cmp) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    *out_cmp = 0;
+
+    err = rpm_split_evr_ex(v1, &e1, &ver1, &ver1_len, &rel1, &rel1_len, &has_r1);
+    if (err != UTILITY_SUCCESS) {
+        return err;
+    }
+    err = rpm_split_evr_ex(v2, &e2, &ver2, &ver2_len, &rel2, &rel2_len, &has_r2);
+    if (err != UTILITY_SUCCESS) {
+        return err;
+    }
+
+    if (e1 != e2) {
+        *out_cmp = (e1 > e2) ? 1 : -1;
+        return UTILITY_SUCCESS;
+    }
+    cmp = rpm_vercmp_slice(ver1, ver1_len, ver2, ver2_len);
+    if (cmp != 0) {
+        *out_cmp = cmp;
+        return UTILITY_SUCCESS;
+    }
+    /* Strict rpm-version(7) EVR ordering: more components sort newer when equal */
+    if (has_r1 != has_r2) {
+        *out_cmp = has_r1 ? 1 : -1;
+        return UTILITY_SUCCESS;
+    }
+    if (has_r1 && has_r2) {
+        *out_cmp = rpm_vercmp_slice(rel1, rel1_len, rel2, rel2_len);
+        return UTILITY_SUCCESS;
+    }
+    *out_cmp = 0;
+    return UTILITY_SUCCESS;
 }
 
 int utility_tri_pkg_rpm_vercmp(const char *v1, const char *v2) {
-    uint64_t e1 = 0, e2 = 0;
-    char ver1[128], ver2[128];
-    char rel1[128], rel2[128];
-    int has_r1 = 0, has_r2 = 0;
-    int cmp;
-
-    rpm_split_evr(v1, &e1, ver1, sizeof(ver1), rel1, sizeof(rel1), &has_r1);
-    rpm_split_evr(v2, &e2, ver2, sizeof(ver2), rel2, sizeof(rel2), &has_r2);
-
-    if (e1 != e2) {
-        return (e1 > e2) ? 1 : -1;
+    int cmp = 0;
+    if (!v1 && !v2) return 0;
+    if (!v1) return -1;
+    if (!v2) return 1;
+    if (utility_tri_pkg_rpm_vercmp_ex(v1, v2, &cmp) != UTILITY_SUCCESS) {
+        return 0;
     }
-    cmp = rpm_vercmp_segment(ver1, ver2);
-    if (cmp != 0) {
-        return cmp;
-    }
-    if (has_r1 || has_r2) {
-        return rpm_vercmp_segment(rel1, rel2);
-    }
-    return 0;
+    return cmp;
 }
 
 /* ============================================================================
@@ -855,19 +952,19 @@ static int rpm_xml_get_attr(
     p = tag_body;
 
     while (*p != '\0') {
-        while (*p != '\0' && isspace((unsigned char)*p)) p++;
+        while (*p != '\0' && rpm_is_space((unsigned char)*p)) p++;
         if (strncmp(p, attr_name, alen) == 0 &&
-            (p[alen] == '=' || isspace((unsigned char)p[alen]))) {
+            (p[alen] == '=' || rpm_is_space((unsigned char)p[alen]))) {
             const char *q = p + alen;
             char quote;
             size_t len = 0;
-            while (*q != '\0' && isspace((unsigned char)*q)) q++;
+            while (*q != '\0' && rpm_is_space((unsigned char)*q)) q++;
             if (*q != '=') {
                 p++;
                 continue;
             }
             q++;
-            while (*q != '\0' && isspace((unsigned char)*q)) q++;
+            while (*q != '\0' && rpm_is_space((unsigned char)*q)) q++;
             if (*q != '"' && *q != '\'') {
                 return -1;
             }
@@ -883,7 +980,7 @@ static int rpm_xml_get_attr(
             rpm_xml_unescape(out_buf);
             return 0;
         }
-        while (*p != '\0' && !isspace((unsigned char)*p)) {
+        while (*p != '\0' && !rpm_is_space((unsigned char)*p)) {
             if (*p == '"' || *p == '\'') {
                 char qch = *p++;
                 while (*p != '\0' && *p != qch) p++;
@@ -903,13 +1000,15 @@ static void rpm_xml_tag_name(const char *tag_body, char *out_name, size_t out_sz
     *out_is_close = 0;
     out_name[0] = '\0';
     if (!p) return;
-    while (*p != '\0' && isspace((unsigned char)*p)) p++;
+    while (*p != '\0' && rpm_is_space((unsigned char)*p)) p++;
     if (*p == '/') {
         *out_is_close = 1;
         p++;
     }
-    while (*p != '\0' && !isspace((unsigned char)*p) && *p != '/' && *p != '>') {
-        if (len + 1 < out_sz) {
+    while (*p != '\0' && !rpm_is_space((unsigned char)*p) && *p != '/' && *p != '>') {
+        if (*p == ':') {
+            len = 0;
+        } else if (len + 1 < out_sz) {
             out_name[len++] = *p;
         }
         p++;
@@ -1027,31 +1126,123 @@ typedef enum {
 } rpm_xml_cap_t;
 
 typedef struct {
-    utility_pkg_record_t *records;
-    size_t                count;
-    size_t                cap;
-    utility_pkg_record_t  cur;
-    int                   in_pkg;
-    int                   is_rpm_pkg;
-    int                   in_tag;
-    char                  tag_buf[4096];
-    size_t                tag_len;
-    rpm_xml_cap_t         cap_field;
-    char                  text_buf[512];
-    size_t                text_len;
-    int                   oom;
+    char  *data;
+    size_t len;
+    size_t cap;
+} rpm_dyn_buf_t;
+
+static int rpm_dyn_append(rpm_dyn_buf_t *b, const char *s, size_t n) {
+    if (!b || (!s && n > 0U)) {
+        return -1;
+    }
+    if (n == 0U) {
+        return 0;
+    }
+    if (b->len + n + 1U > b->cap) {
+        size_t ncap = (b->cap == 0U) ? 128U : (b->cap * 2U);
+        char *nb;
+        while (ncap < b->len + n + 1U) {
+            if (ncap > (size_t)(16UL * 1024UL * 1024UL)) {
+                return -1;
+            }
+            ncap *= 2U;
+        }
+        nb = (char *)realloc(b->data, ncap);
+        if (!nb) {
+            return -1;
+        }
+        b->data = nb;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return 0;
+}
+
+static int rpm_dyn_append_item(rpm_dyn_buf_t *b, const char *item) {
+    size_t len;
+    if (!b || !item || item[0] == '\0') {
+        return 0;
+    }
+    len = strlen(item);
+    if (b->len > 0U) {
+        char sep = UTILITY_PKGDEPS_DELIM;
+        if (rpm_dyn_append(b, &sep, 1U) != 0) {
+            return -1;
+        }
+    }
+    return rpm_dyn_append(b, item, len);
+}
+
+static const char *rpm_flags_to_op(const char *flags) {
+    if (!flags || flags[0] == '\0') return NULL;
+    if (strcmp(flags, "EQ") == 0) return "=";
+    if (strcmp(flags, "GE") == 0) return ">=";
+    if (strcmp(flags, "LE") == 0) return "<=";
+    if (strcmp(flags, "GT") == 0) return ">";
+    if (strcmp(flags, "LT") == 0) return "<";
+    return NULL;
+}
+
+typedef struct {
+    utility_pkg_record_t   *records;
+    utility_pkgdep_input_t *dep_inputs;
+    char                  **owned_deps;
+    char                  **owned_provs;
+    size_t                  count;
+    size_t                  cap;
+    utility_pkg_record_t    cur;
+    rpm_dyn_buf_t           cur_deps;
+    rpm_dyn_buf_t           cur_provs;
+    int                     in_pkg;
+    int                     is_rpm_pkg;
+    int                     in_requires;
+    int                     in_provides;
+    int                     in_tag;
+    char                    tag_buf[4096];
+    size_t                  tag_len;
+    rpm_xml_cap_t           cap_field;
+    char                    text_buf[512];
+    size_t                  text_len;
+    int                     oom;
 } rpm_primary_parser_t;
+
+static void rpm_primary_parser_free(rpm_primary_parser_t *p) {
+    size_t i;
+    if (!p) {
+        return;
+    }
+    for (i = 0U; i < p->count; i++) {
+        if (p->owned_deps) free(p->owned_deps[i]);
+        if (p->owned_provs) free(p->owned_provs[i]);
+    }
+    free(p->owned_deps);
+    free(p->owned_provs);
+    free(p->dep_inputs);
+    free(p->records);
+    free(p->cur_deps.data);
+    free(p->cur_provs.data);
+    memset(p, 0, sizeof(*p));
+}
 
 static void rpm_primary_commit_pkg(rpm_primary_parser_t *p) {
     if (!p->in_pkg || !p->is_rpm_pkg || p->cur.name[0] == '\0') {
         memset(&p->cur, 0, sizeof(p->cur));
+        p->cur_deps.len = 0U;
+        p->cur_provs.len = 0U;
         p->in_pkg = 0;
         p->is_rpm_pkg = 0;
+        p->in_requires = 0;
+        p->in_provides = 0;
         return;
     }
     if (p->count == p->cap) {
-        size_t new_cap = (p->cap == 0) ? 64U : (p->cap * 2U);
+        size_t new_cap = (p->cap == 0U) ? 64U : (p->cap * 2U);
         utility_pkg_record_t *nr;
+        utility_pkgdep_input_t *nd;
+        char **od;
+        char **op;
         if (new_cap > 500000U) {
             p->oom = 1;
             return;
@@ -1062,12 +1253,143 @@ static void rpm_primary_commit_pkg(rpm_primary_parser_t *p) {
             return;
         }
         p->records = nr;
+        nd = (utility_pkgdep_input_t *)realloc(p->dep_inputs, new_cap * sizeof(utility_pkgdep_input_t));
+        if (!nd) {
+            p->oom = 1;
+            return;
+        }
+        p->dep_inputs = nd;
+        od = (char **)realloc(p->owned_deps, new_cap * sizeof(char *));
+        if (!od) {
+            p->oom = 1;
+            return;
+        }
+        p->owned_deps = od;
+        op = (char **)realloc(p->owned_provs, new_cap * sizeof(char *));
+        if (!op) {
+            p->oom = 1;
+            return;
+        }
+        p->owned_provs = op;
         p->cap = new_cap;
+        {
+            size_t k;
+            for (k = 0U; k < p->count; k++) {
+                p->dep_inputs[k].name = p->records[k].name;
+            }
+        }
     }
-    p->records[p->count++] = p->cur;
+
+    p->records[p->count] = p->cur;
+    p->owned_deps[p->count] = NULL;
+    p->owned_provs[p->count] = NULL;
+
+    if (p->cur_deps.len > 0U) {
+        char *dcopy = (char *)malloc(p->cur_deps.len + 1U);
+        if (!dcopy) {
+            p->oom = 1;
+            return;
+        }
+        memcpy(dcopy, p->cur_deps.data, p->cur_deps.len + 1U);
+        p->owned_deps[p->count] = dcopy;
+    }
+    if (p->cur_provs.len > 0U) {
+        char *pcopy = (char *)malloc(p->cur_provs.len + 1U);
+        if (!pcopy) {
+            free(p->owned_deps[p->count]);
+            p->owned_deps[p->count] = NULL;
+            p->oom = 1;
+            return;
+        }
+        memcpy(pcopy, p->cur_provs.data, p->cur_provs.len + 1U);
+        p->owned_provs[p->count] = pcopy;
+    }
+
+    memset(&p->dep_inputs[p->count], 0, sizeof(p->dep_inputs[p->count]));
+    p->dep_inputs[p->count].name = p->records[p->count].name;
+    p->dep_inputs[p->count].deps_packed = p->owned_deps[p->count];
+    p->dep_inputs[p->count].provides_packed = p->owned_provs[p->count];
+    p->count++;
+
     memset(&p->cur, 0, sizeof(p->cur));
+    p->cur_deps.len = 0U;
+    p->cur_provs.len = 0U;
     p->in_pkg = 0;
     p->is_rpm_pkg = 0;
+    p->in_requires = 0;
+    p->in_provides = 0;
+}
+
+static void rpm_primary_handle_entry(rpm_primary_parser_t *p) {
+    char ename[256];
+    char flags[16];
+    char ep[32];
+    char ver[64];
+    char rel[64];
+    char evr[160];
+    char token[512];
+    const char *op;
+    size_t pos;
+
+    ename[0] = '\0';
+    flags[0] = '\0';
+    ep[0] = '\0';
+    ver[0] = '\0';
+    rel[0] = '\0';
+
+    if (rpm_xml_get_attr(p->tag_buf, "name", ename, sizeof(ename)) != 0 || ename[0] == '\0') {
+        return;
+    }
+    rpm_xml_unescape(ename);
+
+    /* Filter RPM internal capability probes and config() virtuals */
+    if (strncmp(ename, "rpmlib(", 7) == 0 || strncmp(ename, "config(", 7) == 0) {
+        return;
+    }
+
+    (void)rpm_xml_get_attr(p->tag_buf, "flags", flags, sizeof(flags));
+    (void)rpm_xml_get_attr(p->tag_buf, "epoch", ep, sizeof(ep));
+    (void)rpm_xml_get_attr(p->tag_buf, "ver", ver, sizeof(ver));
+    (void)rpm_xml_get_attr(p->tag_buf, "rel", rel, sizeof(rel));
+
+    evr[0] = '\0';
+    if (ver[0] != '\0') {
+        pos = 0U;
+        if (ep[0] != '\0' && strcmp(ep, "0") != 0) {
+            (void)rpm_append_str(evr, sizeof(evr), &pos, ep);
+            (void)rpm_append_str(evr, sizeof(evr), &pos, ":");
+        }
+        (void)rpm_append_str(evr, sizeof(evr), &pos, ver);
+        if (rel[0] != '\0') {
+            (void)rpm_append_str(evr, sizeof(evr), &pos, "-");
+            (void)rpm_append_str(evr, sizeof(evr), &pos, rel);
+        }
+    }
+
+    op = rpm_flags_to_op(flags);
+    pos = 0U;
+    token[0] = '\0';
+    if (p->in_requires) {
+        (void)rpm_append_str(token, sizeof(token), &pos, ename);
+        if (op && evr[0] != '\0' && ename[0] != '(') {
+            (void)rpm_append_str(token, sizeof(token), &pos, " ");
+            (void)rpm_append_str(token, sizeof(token), &pos, op);
+            (void)rpm_append_str(token, sizeof(token), &pos, " ");
+            (void)rpm_append_str(token, sizeof(token), &pos, evr);
+        }
+        if (rpm_dyn_append_item(&p->cur_deps, token) != 0) {
+            p->oom = 1;
+        }
+    } else if (p->in_provides) {
+        (void)rpm_append_str(token, sizeof(token), &pos, ename);
+        if (evr[0] != '\0') {
+            (void)rpm_append_str(token, sizeof(token), &pos, "=");
+            (void)rpm_append_str(token, sizeof(token), &pos, evr);
+        }
+        if (rpm_dyn_append_item(&p->cur_provs, token) != 0) {
+            p->oom = 1;
+        }
+    }
 }
 
 static void rpm_primary_handle_tag(rpm_primary_parser_t *p) {
@@ -1083,7 +1405,11 @@ static void rpm_primary_handle_tag(rpm_primary_parser_t *p) {
     if (!is_close && strcmp(tname, "package") == 0) {
         char ptype[32];
         memset(&p->cur, 0, sizeof(p->cur));
+        p->cur_deps.len = 0U;
+        p->cur_provs.len = 0U;
         p->in_pkg = 1;
+        p->in_requires = 0;
+        p->in_provides = 0;
         p->cap_field = RPM_XML_CAP_NONE;
         if (rpm_xml_get_attr(p->tag_buf, "type", ptype, sizeof(ptype)) == 0) {
             p->is_rpm_pkg = (strcmp(ptype, "rpm") == 0) ? 1 : 0;
@@ -1102,7 +1428,15 @@ static void rpm_primary_handle_tag(rpm_primary_parser_t *p) {
     }
 
     if (!is_close) {
-        if (strcmp(tname, "name") == 0) {
+        if (strcmp(tname, "requires") == 0) {
+            p->in_requires = 1;
+            p->in_provides = 0;
+        } else if (strcmp(tname, "provides") == 0) {
+            p->in_provides = 1;
+            p->in_requires = 0;
+        } else if (strcmp(tname, "entry") == 0 && (p->in_requires || p->in_provides)) {
+            rpm_primary_handle_entry(p);
+        } else if (strcmp(tname, "name") == 0) {
             p->cap_field = RPM_XML_CAP_NAME;
             p->text_len = 0;
             p->text_buf[0] = '\0';
@@ -1153,7 +1487,11 @@ static void rpm_primary_handle_tag(rpm_primary_parser_t *p) {
             }
         }
     } else {
-        if (strcmp(tname, "name") == 0 && p->cap_field == RPM_XML_CAP_NAME) {
+        if (strcmp(tname, "requires") == 0) {
+            p->in_requires = 0;
+        } else if (strcmp(tname, "provides") == 0) {
+            p->in_provides = 0;
+        } else if (strcmp(tname, "name") == 0 && p->cap_field == RPM_XML_CAP_NAME) {
             p->text_buf[p->text_len] = '\0';
             rpm_xml_unescape(p->text_buf);
             rpm_copy_field(p->cur.name, sizeof(p->cur.name), p->text_buf);
@@ -1282,15 +1620,27 @@ static utility_error_t rpm_index_from_file(
     utility_decomp_sink_destroy(&decomp_sink);
 
     if (rc != UTILITY_SUCCESS || parser.oom) {
-        free(parser.records);
-        return parser.oom ? UTILITY_ERROR_MEMORY_ALLOCATION : rc;
+        int was_oom = parser.oom;
+        rpm_primary_parser_free(&parser);
+        return was_oom ? UTILITY_ERROR_MEMORY_ALLOCATION : rc;
     }
 
-    rc = utility_tri_pkg_write_binary_stores(&paths, parser.records, parser.count);
-    if (rc == UTILITY_SUCCESS && out_pkg_count) {
-        *out_pkg_count = (uint32_t)parser.count;
+    {
+        uint32_t uniq_count = 0U;
+        rc = utility_tri_pkg_write_binary_stores_ex(
+            &paths,
+            UTILITY_DISTRO_FEDORA,
+            cfg->arch,
+            parser.records,
+            parser.dep_inputs,
+            parser.count,
+            &uniq_count
+        );
+        if (rc == UTILITY_SUCCESS && out_pkg_count) {
+            *out_pkg_count = uniq_count;
+        }
     }
-    free(parser.records);
+    rpm_primary_parser_free(&parser);
     return rc;
 }
 
@@ -1419,16 +1769,28 @@ static utility_error_t rpm_sync_index(
     utility_net_session_destroy(session);
 
     if (rc != UTILITY_SUCCESS || resp.status_code != 200 || primary.oom) {
-        free(primary.records);
-        return primary.oom ? UTILITY_ERROR_MEMORY_ALLOCATION
-                           : (rc != UTILITY_SUCCESS ? rc : UTILITY_ERR_NET);
+        int was_oom = primary.oom;
+        rpm_primary_parser_free(&primary);
+        return was_oom ? UTILITY_ERROR_MEMORY_ALLOCATION
+                       : (rc != UTILITY_SUCCESS ? rc : UTILITY_ERR_NET);
     }
 
-    rc = utility_tri_pkg_write_binary_stores(&paths, primary.records, primary.count);
-    if (rc == UTILITY_SUCCESS && out_pkg_count) {
-        *out_pkg_count = (uint32_t)primary.count;
+    {
+        uint32_t uniq_count = 0U;
+        rc = utility_tri_pkg_write_binary_stores_ex(
+            &paths,
+            UTILITY_DISTRO_FEDORA,
+            cfg->arch,
+            primary.records,
+            primary.dep_inputs,
+            primary.count,
+            &uniq_count
+        );
+        if (rc == UTILITY_SUCCESS && out_pkg_count) {
+            *out_pkg_count = uniq_count;
+        }
     }
-    free(primary.records);
+    rpm_primary_parser_free(&primary);
     return rc;
 }
 

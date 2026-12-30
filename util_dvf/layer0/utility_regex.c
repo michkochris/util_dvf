@@ -927,6 +927,12 @@ utility_error_t utility_regex_bre_to_ere(
             }
             {
                 unsigned char nxt = (unsigned char)bre.data[i + 1U];
+                if (nxt >= (unsigned char)'1' && nxt <= (unsigned char)'9') {
+                    (void)utility_arena_reset_to(arena, mark);
+                    utility_diag_set(diag, UTILITY_ERR_NOT_IMPLEMENTED, 1U, i + 1U, i,
+                                     "in-pattern BRE backreferences (\\1..\\9) are unsupported in linear-time Pike VM");
+                    return UTILITY_ERR_NOT_IMPLEMENTED;
+                }
                 if (nxt == (unsigned char)'(' || nxt == (unsigned char)')' ||
                     nxt == (unsigned char)'+' || nxt == (unsigned char)'?' ||
                     nxt == (unsigned char)'|' || nxt == (unsigned char)'{' ||

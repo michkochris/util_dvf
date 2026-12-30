@@ -22,7 +22,6 @@
 #include "utility_fluxmatter.h"
 #include "utility_submatter.h"
 #include "utility_rawmatter.h"
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -216,90 +215,150 @@ static utility_matter_status_t alpm_run_tar_pass(
  * 1. Authentic libalpm Version Comparator (epoch:pkgver-pkgrel)
  * ========================================================================== */
 
-static void alpm_split_evr(
-    const char *full,
-    unsigned long *out_epoch,
-    char *out_ver,
-    size_t ver_sz,
-    char *out_rel,
-    size_t rel_sz,
-    int *out_has_rel
-) {
-    const char *p = full ? full : "";
-    const char *colon;
-    const char *dash;
-    size_t vlen;
-
-    *out_epoch = 0UL;
-    out_ver[0] = '\0';
-    out_rel[0] = '\0';
-    *out_has_rel = 0;
-
-    colon = strchr(p, ':');
-    if (colon && colon > p) {
-        const char *q = p;
-        int all_digits = 1;
-        while (q < colon) {
-            if (!isdigit((unsigned char)*q)) {
-                all_digits = 0;
-                break;
-            }
-            q++;
-        }
-        if (all_digits) {
-            *out_epoch = strtoul(p, NULL, 10);
-            p = colon + 1;
-        }
-    }
-
-    dash = strrchr(p, '-');
-    if (dash && dash > p) {
-        vlen = (size_t)(dash - p);
-        if (vlen >= ver_sz) vlen = ver_sz - 1U;
-        memcpy(out_ver, p, vlen);
-        out_ver[vlen] = '\0';
-        alpm_copy_field(out_rel, rel_sz, dash + 1);
-        *out_has_rel = 1;
-    } else {
-        alpm_copy_field(out_ver, ver_sz, p);
-    }
+static int alpm_is_digit(unsigned char c) {
+    return (c >= (unsigned char)'0' && c <= (unsigned char)'9') ? 1 : 0;
 }
 
-/* Exact libalpm rpmvercmp algorithm (Arch vercmp semantics) */
-static int alpm_rpmvercmp_seg(const char *a, const char *b) {
+static int alpm_is_alpha(unsigned char c) {
+    return ((c >= (unsigned char)'A' && c <= (unsigned char)'Z') ||
+            (c >= (unsigned char)'a' && c <= (unsigned char)'z')) ? 1 : 0;
+}
+
+static int alpm_is_alnum(unsigned char c) {
+    return (alpm_is_digit(c) || alpm_is_alpha(c)) ? 1 : 0;
+}
+
+static utility_error_t alpm_bounded_len(const char *s, size_t max_len, size_t *out_len) {
+    size_t n = 0U;
+    if (!s || !out_len) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    while (n <= max_len && s[n] != '\0') {
+        n++;
+    }
+    if (n > max_len) {
+        return UTILITY_ERROR_SIZE_LIMIT;
+    }
+    *out_len = n;
+    return UTILITY_SUCCESS;
+}
+
+static utility_error_t alpm_split_evr_ex(
+    const char *full,
+    utility_u64_t *out_epoch,
+    const char **out_ver,
+    size_t *out_ver_len,
+    const char **out_rel,
+    size_t *out_rel_len,
+    int *out_has_rel
+) {
+    const utility_u64_t k_u64_max = UTILITY_U64_C(0xFFFFFFFFU, 0xFFFFFFFFU);
+    size_t total_len = 0U;
+    utility_error_t err;
+    const char *p;
+    const char *end;
+    const char *colon;
+    const char *dash = NULL;
+    const char *scan;
+
+    err = alpm_bounded_len(full, UTILITY_PKG_VER_MAX_INPUT, &total_len);
+    if (err != UTILITY_SUCCESS) {
+        return err;
+    }
+
+    *out_epoch = (utility_u64_t)0U;
+    *out_has_rel = 0;
+    p = full;
+    end = full + total_len;
+
+    colon = (const char *)memchr(p, ':', (size_t)(end - p));
+    if (colon != NULL) {
+        const char *q;
+        utility_u64_t ep = (utility_u64_t)0U;
+        if (colon == p) {
+            return UTILITY_ERROR_INVALID_INPUT;
+        }
+        for (q = p; q < colon; q++) {
+            unsigned int digit;
+            if (!alpm_is_digit((unsigned char)*q)) {
+                return UTILITY_ERROR_INVALID_INPUT;
+            }
+            digit = (unsigned int)((unsigned char)*q - (unsigned char)'0');
+            if (ep > (k_u64_max - (utility_u64_t)digit) / (utility_u64_t)10U) {
+                return UTILITY_ERR_SEC_OVERFLOW;
+            }
+            ep = ep * (utility_u64_t)10U + (utility_u64_t)digit;
+        }
+        *out_epoch = ep;
+        p = colon + 1;
+    }
+
+    for (scan = end; scan > p; scan--) {
+        if (scan[-1] == '-') {
+            dash = scan - 1;
+            break;
+        }
+    }
+
+    if (dash != NULL) {
+        *out_ver = p;
+        *out_ver_len = (size_t)(dash - p);
+        *out_rel = dash + 1;
+        *out_rel_len = (size_t)(end - (dash + 1));
+        *out_has_rel = 1;
+    } else {
+        *out_ver = p;
+        *out_ver_len = (size_t)(end - p);
+        *out_rel = end;
+        *out_rel_len = 0U;
+    }
+    return UTILITY_SUCCESS;
+}
+
+/*
+ * Exact libalpm rpmvercmp algorithm (Arch vercmp semantics):
+ *   - '~' and '^' are ordinary non-alphanumeric separators (NOT pre/post ops)
+ *   - Numeric runs beat alphabetic runs; arbitrary-length digit comparisons
+ *   - End-of-string tie-breaking: 1.0a < 1.0 < 1.0.a < 1.0.1
+ */
+static int alpm_rpmvercmp_slice(const char *a, size_t alen, const char *b, size_t blen) {
+    const char *ae = a + alen;
+    const char *be = b + blen;
+    const char *ptr1 = a;
+    const char *ptr2 = b;
     const char *one = a;
     const char *two = b;
 
-    if (strcmp(a, b) == 0) {
+    if (alen == blen && (alen == 0U || memcmp(a, b, alen) == 0)) {
         return 0;
     }
 
-    while (*one && *two) {
+    while (one < ae && two < be) {
         const char *s1;
         const char *s2;
         int isnum;
 
-        while (*one && !isalnum((unsigned char)*one)) one++;
-        while (*two && !isalnum((unsigned char)*two)) two++;
+        while (one < ae && !alpm_is_alnum((unsigned char)*one)) one++;
+        while (two < be && !alpm_is_alnum((unsigned char)*two)) two++;
 
-        if (!(*one && *two)) {
+        if (one >= ae || two >= be) {
             break;
         }
 
         /* Compare separator runs (if one had more non-alnum separators before this point) */
-        if ((one - a) != (two - b)) {
-            return ((one - a) < (two - b)) ? -1 : 1;
+        if ((one - ptr1) != (two - ptr2)) {
+            return ((one - ptr1) < (two - ptr2)) ? -1 : 1;
         }
 
         s1 = one;
         s2 = two;
-        if (isdigit((unsigned char)*one)) {
-            while (*one && isdigit((unsigned char)*one)) one++;
-            while (*two && isdigit((unsigned char)*two)) two++;
+        if (alpm_is_digit((unsigned char)*one)) {
+            while (one < ae && alpm_is_digit((unsigned char)*one)) one++;
+            while (two < be && alpm_is_digit((unsigned char)*two)) two++;
             isnum = 1;
         } else {
-            while (*one && isalpha((unsigned char)*one)) one++;
-            while (*two && isalpha((unsigned char)*two)) two++;
+            while (one < ae && alpm_is_alpha((unsigned char)*one)) one++;
+            while (two < be && alpm_is_alpha((unsigned char)*two)) two++;
             isnum = 0;
         }
 
@@ -318,7 +377,7 @@ static int alpm_rpmvercmp_seg(const char *a, const char *b) {
             if (len1 != len2) {
                 return (len1 > len2) ? 1 : -1;
             }
-            if (len1 > 0) {
+            if (len1 > 0U) {
                 int c = memcmp(s1, s2, len1);
                 if (c != 0) return (c < 0) ? -1 : 1;
             }
@@ -326,54 +385,86 @@ static int alpm_rpmvercmp_seg(const char *a, const char *b) {
             size_t len1 = (size_t)(one - s1);
             size_t len2 = (size_t)(two - s2);
             size_t mlen = (len1 < len2) ? len1 : len2;
-            int c = memcmp(s1, s2, mlen);
+            int c = (mlen > 0U) ? memcmp(s1, s2, mlen) : 0;
             if (c != 0) return (c < 0) ? -1 : 1;
             if (len1 != len2) return (len1 < len2) ? -1 : 1;
         }
 
-        a = one;
-        b = two;
+        ptr1 = one;
+        ptr2 = two;
     }
 
     /* End-of-string tie-breaking (libalpm rule: 1.0a < 1.0 < 1.0.a < 1.0.1) */
-    if (!*one && !*two) {
+    if (one >= ae && two >= be) {
         return 0;
     }
-    if ((!*one && !isalpha((unsigned char)*two)) || isalpha((unsigned char)*one)) {
+    if ((one >= ae && !alpm_is_alpha((unsigned char)*two)) ||
+        (one < ae && alpm_is_alpha((unsigned char)*one))) {
         return -1;
     }
     return 1;
 }
 
-int utility_tri_pkg_alpm_vercmp(const char *v1, const char *v2) {
-    unsigned long e1 = 0UL, e2 = 0UL;
-    char ver1[UTILITY_PKG_VER_MAX], ver2[UTILITY_PKG_VER_MAX];
-    char rel1[UTILITY_PKG_VER_MAX], rel2[UTILITY_PKG_VER_MAX];
-    int has_rel1 = 0, has_rel2 = 0;
+utility_error_t utility_tri_pkg_alpm_vercmp_ex(const char *v1, const char *v2, int *out_cmp) {
+    utility_u64_t e1 = (utility_u64_t)0U;
+    utility_u64_t e2 = (utility_u64_t)0U;
+    const char *ver1 = NULL;
+    const char *ver2 = NULL;
+    const char *rel1 = NULL;
+    const char *rel2 = NULL;
+    size_t ver1_len = 0U;
+    size_t ver2_len = 0U;
+    size_t rel1_len = 0U;
+    size_t rel2_len = 0U;
+    int has_rel1 = 0;
+    int has_rel2 = 0;
+    utility_error_t err;
     int rc;
 
-    if (!v1 && !v2) return 0;
-    if (!v1) return -1;
-    if (!v2) return 1;
-    if (strcmp(v1, v2) == 0) return 0;
+    if (!v1 || !v2 || !out_cmp) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    *out_cmp = 0;
 
-    alpm_split_evr(v1, &e1, ver1, sizeof(ver1), rel1, sizeof(rel1), &has_rel1);
-    alpm_split_evr(v2, &e2, ver2, sizeof(ver2), rel2, sizeof(rel2), &has_rel2);
-
-    if (e1 != e2) {
-        return (e1 < e2) ? -1 : 1;
+    /* Validate BOTH inputs before any equality short-circuit */
+    err = alpm_split_evr_ex(v1, &e1, &ver1, &ver1_len, &rel1, &rel1_len, &has_rel1);
+    if (err != UTILITY_SUCCESS) {
+        return err;
+    }
+    err = alpm_split_evr_ex(v2, &e2, &ver2, &ver2_len, &rel2, &rel2_len, &has_rel2);
+    if (err != UTILITY_SUCCESS) {
+        return err;
     }
 
-    rc = alpm_rpmvercmp_seg(ver1, ver2);
+    if (e1 != e2) {
+        *out_cmp = (e1 < e2) ? -1 : 1;
+        return UTILITY_SUCCESS;
+    }
+
+    rc = alpm_rpmvercmp_slice(ver1, ver1_len, ver2, ver2_len);
     if (rc != 0) {
-        return rc;
+        *out_cmp = rc;
+        return UTILITY_SUCCESS;
     }
 
     /* libalpm only compares pkgrel when BOTH sides specify one */
     if (has_rel1 && has_rel2) {
-        return alpm_rpmvercmp_seg(rel1, rel2);
+        *out_cmp = alpm_rpmvercmp_slice(rel1, rel1_len, rel2, rel2_len);
+        return UTILITY_SUCCESS;
     }
-    return 0;
+    *out_cmp = 0;
+    return UTILITY_SUCCESS;
+}
+
+int utility_tri_pkg_alpm_vercmp(const char *v1, const char *v2) {
+    int cmp = 0;
+    if (!v1 && !v2) return 0;
+    if (!v1) return -1;
+    if (!v2) return 1;
+    if (utility_tri_pkg_alpm_vercmp_ex(v1, v2, &cmp) != UTILITY_SUCCESS) {
+        return 0;
+    }
+    return cmp;
 }
 
 /* ============================================================================
@@ -381,39 +472,166 @@ int utility_tri_pkg_alpm_vercmp(const char *v1, const char *v2) {
  * ========================================================================== */
 
 typedef struct {
-    const char           *repo_name;
-    utility_pkg_record_t *records;
-    size_t                count;
-    size_t                cap;
-    int                   oom;
+    char  *data;
+    size_t len;
+    size_t cap;
+} alpm_dyn_buf_t;
+
+static int alpm_dyn_append_item(alpm_dyn_buf_t *b, const char *item) {
+    size_t ilen;
+    size_t add;
+    if (!b || !item || item[0] == '\0') {
+        return 0;
+    }
+    ilen = strlen(item);
+    add = ilen + ((b->len > 0U) ? 1U : 0U);
+    if (b->len + add + 1U > b->cap) {
+        size_t ncap = (b->cap == 0U) ? 128U : (b->cap * 2U);
+        char *nb;
+        while (ncap < b->len + add + 1U) {
+            if (ncap > (size_t)(16UL * 1024UL * 1024UL)) {
+                return -1;
+            }
+            ncap *= 2U;
+        }
+        nb = (char *)realloc(b->data, ncap);
+        if (!nb) {
+            return -1;
+        }
+        b->data = nb;
+        b->cap = ncap;
+    }
+    if (b->len > 0U) {
+        b->data[b->len++] = UTILITY_PKGDEPS_DELIM;
+    }
+    memcpy(b->data + b->len, item, ilen);
+    b->len += ilen;
+    b->data[b->len] = '\0';
+    return 0;
+}
+
+typedef struct {
+    const char             *repo_name;
+    utility_pkg_record_t   *records;
+    utility_pkgdep_input_t *dep_inputs;
+    char                  **owned_deps;
+    char                  **owned_provs;
+    size_t                  count;
+    size_t                  cap;
+    int                     oom;
 } alpm_db_index_ctx_t;
 
-static int alpm_db_push_record(alpm_db_index_ctx_t *ictx, const utility_pkg_record_t *rec) {
-    if (!ictx || !rec || rec->name[0] == '\0') return 0;
+static void alpm_db_index_ctx_free(alpm_db_index_ctx_t *ictx) {
+    size_t i;
+    if (!ictx) {
+        return;
+    }
+    for (i = 0U; i < ictx->count; i++) {
+        if (ictx->owned_deps) free(ictx->owned_deps[i]);
+        if (ictx->owned_provs) free(ictx->owned_provs[i]);
+    }
+    free(ictx->owned_deps);
+    free(ictx->owned_provs);
+    free(ictx->dep_inputs);
+    free(ictx->records);
+    ictx->owned_deps = NULL;
+    ictx->owned_provs = NULL;
+    ictx->dep_inputs = NULL;
+    ictx->records = NULL;
+    ictx->count = 0U;
+    ictx->cap = 0U;
+}
+
+static int alpm_db_push_record(
+    alpm_db_index_ctx_t *ictx,
+    const utility_pkg_record_t *rec,
+    char *deps_str,
+    char *provs_str
+) {
+    if (!ictx || !rec || rec->name[0] == '\0') {
+        free(deps_str);
+        free(provs_str);
+        return 0;
+    }
     if (ictx->count == ictx->cap) {
-        size_t ncap = (ictx->cap == 0) ? 64U : (ictx->cap * 2U);
+        size_t ncap = (ictx->cap == 0U) ? 64U : (ictx->cap * 2U);
         utility_pkg_record_t *nr;
+        utility_pkgdep_input_t *nd;
+        char **od;
+        char **op;
         if (ncap > 500000U) {
+            free(deps_str);
+            free(provs_str);
             ictx->oom = 1;
             return -1;
         }
         nr = (utility_pkg_record_t *)realloc(ictx->records, ncap * sizeof(utility_pkg_record_t));
         if (!nr) {
+            free(deps_str);
+            free(provs_str);
             ictx->oom = 1;
             return -1;
         }
         ictx->records = nr;
+        nd = (utility_pkgdep_input_t *)realloc(ictx->dep_inputs, ncap * sizeof(utility_pkgdep_input_t));
+        if (!nd) {
+            free(deps_str);
+            free(provs_str);
+            ictx->oom = 1;
+            return -1;
+        }
+        ictx->dep_inputs = nd;
+        od = (char **)realloc(ictx->owned_deps, ncap * sizeof(char *));
+        if (!od) {
+            free(deps_str);
+            free(provs_str);
+            ictx->oom = 1;
+            return -1;
+        }
+        ictx->owned_deps = od;
+        op = (char **)realloc(ictx->owned_provs, ncap * sizeof(char *));
+        if (!op) {
+            free(deps_str);
+            free(provs_str);
+            ictx->oom = 1;
+            return -1;
+        }
+        ictx->owned_provs = op;
         ictx->cap = ncap;
+        {
+            size_t k;
+            for (k = 0U; k < ictx->count; k++) {
+                ictx->dep_inputs[k].name = ictx->records[k].name;
+            }
+        }
     }
-    ictx->records[ictx->count++] = *rec;
+    ictx->records[ictx->count] = *rec;
+    ictx->owned_deps[ictx->count] = deps_str;
+    ictx->owned_provs[ictx->count] = provs_str;
+    memset(&ictx->dep_inputs[ictx->count], 0, sizeof(ictx->dep_inputs[ictx->count]));
+    ictx->dep_inputs[ictx->count].name = ictx->records[ictx->count].name;
+    ictx->dep_inputs[ictx->count].deps_packed = deps_str;
+    ictx->dep_inputs[ictx->count].provides_packed = provs_str;
+    ictx->count++;
     return 0;
 }
 
-static void alpm_parse_desc_text(const char *text, utility_pkg_record_t *out_rec) {
+static int alpm_parse_desc_text(
+    const char *text,
+    utility_pkg_record_t *out_rec,
+    alpm_dyn_buf_t *out_deps,
+    alpm_dyn_buf_t *out_provs
+) {
     const char *p = text;
     char section[64];
 
     memset(out_rec, 0, sizeof(*out_rec));
+    if (out_deps) {
+        memset(out_deps, 0, sizeof(*out_deps));
+    }
+    if (out_provs) {
+        memset(out_provs, 0, sizeof(*out_provs));
+    }
     section[0] = '\0';
 
     while (*p != '\0') {
@@ -445,12 +663,21 @@ static void alpm_parse_desc_text(const char *text, utility_pkg_record_t *out_rec
                 alpm_copy_field(out_rec->sha256, sizeof(out_rec->sha256), line);
             } else if (strcmp(section, "%CSIZE%") == 0 && out_rec->size == 0) {
                 out_rec->size = (uint64_t)strtoul(line, NULL, 10);
+            } else if (strcmp(section, "%DEPENDS%") == 0 && out_deps) {
+                if (alpm_dyn_append_item(out_deps, line) != 0) {
+                    return -1;
+                }
+            } else if (strcmp(section, "%PROVIDES%") == 0 && out_provs) {
+                if (alpm_dyn_append_item(out_provs, line) != 0) {
+                    return -1;
+                }
             }
         }
 
         if (!nl) break;
         p = nl + 1;
     }
+    return 0;
 }
 
 static utility_matter_status_t alpm_on_db_tar_entry(
@@ -465,6 +692,8 @@ static utility_matter_status_t alpm_on_db_tar_entry(
     size_t cap;
     size_t total = 0;
     utility_pkg_record_t rec;
+    alpm_dyn_buf_t deps_buf;
+    alpm_dyn_buf_t provs_buf;
 
     if (!entry || !ictx) return UTILITY_MATTER_ERR_INVAL;
     if (entry->type != UTILITY_ENTRY_REG || !payload_stream) {
@@ -502,11 +731,17 @@ static utility_matter_status_t alpm_on_db_tar_entry(
     }
     buf[total] = '\0';
 
-    alpm_parse_desc_text(buf, &rec);
+    if (alpm_parse_desc_text(buf, &rec, &deps_buf, &provs_buf) != 0) {
+        free(buf);
+        free(deps_buf.data);
+        free(provs_buf.data);
+        ictx->oom = 1;
+        return UTILITY_MATTER_ERR_NOMEM;
+    }
     free(buf);
 
     if (rec.name[0] != '\0') {
-        if (alpm_db_push_record(ictx, &rec) != 0) {
+        if (alpm_db_push_record(ictx, &rec, deps_buf.data, provs_buf.data) != 0) {
             return UTILITY_MATTER_ERR_NOMEM;
         }
         if (s_alpm_hooks_active && s_alpm_hooks.db_hook) {
@@ -517,6 +752,9 @@ static utility_matter_status_t alpm_on_db_tar_entry(
                 s_alpm_hooks.db_ctx
             );
         }
+    } else {
+        free(deps_buf.data);
+        free(provs_buf.data);
     }
     return UTILITY_MATTER_OK;
 }
@@ -529,6 +767,7 @@ static utility_error_t alpm_index_from_file(
     utility_repo_paths_t paths;
     alpm_db_index_ctx_t ictx;
     utility_matter_status_t mst;
+    uint32_t uniq_count = 0U;
     utility_error_t rc;
 
     if (out_pkg_count) *out_pkg_count = 0;
@@ -546,19 +785,27 @@ static utility_error_t alpm_index_from_file(
 
     mst = alpm_run_tar_pass(db_path, alpm_on_db_tar_entry, &ictx);
     if (ictx.oom) {
-        free(ictx.records);
+        alpm_db_index_ctx_free(&ictx);
         return UTILITY_ERROR_MEMORY_ALLOCATION;
     }
     if (mst != UTILITY_MATTER_OK) {
-        free(ictx.records);
+        alpm_db_index_ctx_free(&ictx);
         return UTILITY_ERR_PROTOCOL;
     }
 
-    rc = utility_tri_pkg_write_binary_stores(&paths, ictx.records, ictx.count);
+    rc = utility_tri_pkg_write_binary_stores_ex(
+        &paths,
+        UTILITY_DISTRO_ARCH,
+        cfg->arch,
+        ictx.records,
+        ictx.dep_inputs,
+        ictx.count,
+        &uniq_count
+    );
     if (rc == UTILITY_SUCCESS && out_pkg_count) {
-        *out_pkg_count = (uint32_t)ictx.count;
+        *out_pkg_count = uniq_count;
     }
-    free(ictx.records);
+    alpm_db_index_ctx_free(&ictx);
     return rc;
 }
 

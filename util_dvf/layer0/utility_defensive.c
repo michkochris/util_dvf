@@ -595,6 +595,20 @@ const char* utility_error_string(utility_error_t error) {
             return "Checksum verification failed";
         case UTILITY_ERR_NET:
             return "Network transport error";
+        case UTILITY_ERR_SEC_OVERFLOW:
+            return "Arithmetic overflow blocked";
+        case UTILITY_ERR_SEC_TRAVERSAL:
+            return "Path traversal blocked";
+        case UTILITY_ERR_SEC_SYMLINK_ESCAPE:
+            return "Symlink escape blocked";
+        case UTILITY_ERR_SEC_BOMB_CAP:
+            return "Resource/bomb cap exceeded";
+        case UTILITY_ERR_SEC_FAULT_STATE:
+            return "Irrevocable fault state latched";
+        case UTILITY_ERR_SEC_PEERCRED:
+            return "Peer credential verification failed";
+        case UTILITY_ERR_NOT_FOUND:
+            return "Not found";
         default:
             return "Unknown error";
     }

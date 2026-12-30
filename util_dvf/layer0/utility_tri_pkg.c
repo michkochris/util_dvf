@@ -12,9 +12,29 @@
 
 #include "utility_tri_pkg.h"
 #include "utility_tri_pkg_internal.h"
-#include <ctype.h>
+#include "utility_psychic.h"
 #include <dirent.h>
 #include <sys/mman.h>
+
+static int tri_is_space(unsigned char c) {
+    return (c == (unsigned char)' '  || c == (unsigned char)'\t' ||
+            c == (unsigned char)'\n' || c == (unsigned char)'\r' ||
+            c == (unsigned char)'\v' || c == (unsigned char)'\f') ? 1 : 0;
+}
+
+static int tri_is_alnum(unsigned char c) {
+    return ((c >= (unsigned char)'0' && c <= (unsigned char)'9') ||
+            (c >= (unsigned char)'A' && c <= (unsigned char)'Z') ||
+            (c >= (unsigned char)'a' && c <= (unsigned char)'z')) ? 1 : 0;
+}
+
+static int tri_has_suffix(const char *str, size_t len, const char *suffix) {
+    size_t slen = strlen(suffix);
+    if (len < slen) {
+        return 0;
+    }
+    return (memcmp(str + (len - slen), suffix, slen) == 0) ? 1 : 0;
+}
 
 /* ELF e_machine constants */
 #define TRI_EM_386      3U
@@ -138,6 +158,8 @@ void utility_ui_theme_arch_utils(utility_ui_theme_t *out_theme) {
     out_theme->bar_empty_glyph = "-";
     out_theme->arrow_glyph     = "->";
     out_theme->bar_width       = 20;
+    out_theme->color_gold      = "\033[1;33m"; /* Gold */
+    out_theme->color_silver    = "\033[0;37m"; /* Silver */
 }
 
 static void ui_append_str(char *dst, size_t cap, size_t *pos, const char *src) {
@@ -647,134 +669,43 @@ utility_error_t utility_tri_pkg_mkdir_p(const char *dir_path, mode_t mode) {
     return UTILITY_SUCCESS;
 }
 
-static int tri_join2(char *dst, size_t dst_sz, const char *a, const char *b) {
-    size_t alen;
-    size_t blen;
-    int need_slash;
-
-    if (!dst || dst_sz == 0 || !a || !b) return -1;
-    alen = strlen(a);
-    while (alen > 1 && a[alen - 1] == '/') alen--;
-    while (*b == '/') b++;
-    blen = strlen(b);
-    need_slash = (alen > 0 && a[alen - 1] != '/') ? 1 : 0;
-    if (alen + (size_t)need_slash + blen + 1 > dst_sz) return -1;
-    memcpy(dst, a, alen);
-    if (need_slash) {
-        dst[alen] = '/';
-        memcpy(dst + alen + 1, b, blen + 1);
-    } else {
-        memcpy(dst + alen, b, blen + 1);
-    }
-    return 0;
-}
-
 /*
  * Pure C89 Layer 0 FHS & dynamic linker (ld-linux) symlink reconciler.
- * Ensures standard FHS directories exist and reconciles the canonical
- * dynamic loader symlink (e.g. lib64/ld-linux-x86-64.so.2 or
- * lib/ld-linux-aarch64.so.1) if a multiarch loader exists inside sysroot.
+ * Delegates safely to utility_psychic_repair():
+ *   - NEVER enables UTILITY_PSYCHIC_FLAG_MERGE_SPLIT
+ *   - Only forwards UTILITY_PSYCHIC_FLAG_ALLOW_LIVE when targeting live "/"
+ *     if the caller already satisfied ARCH_UTILS_ALLOW_LIVE_ROOT=1.
  */
 utility_error_t utility_tri_pkg_reconcile_fhs_ld(
     const char *sysroot,
     const char *arch
 ) {
-    const char *norm;
-    const char *ld_dir = NULL;
-    const char *ld_name = NULL;
-    const char *triplet = NULL;
-    char dir_buf[UTILITY_CFG_PATH_MAX];
-    char ld_link_path[UTILITY_CFG_PATH_MAX];
-    char cand1[UTILITY_CFG_PATH_MAX];
-    char cand2[UTILITY_CFG_PATH_MAX];
-    char rel_target[UTILITY_CFG_PATH_MAX];
-    struct stat st;
-    struct stat lst;
+    utility_psychic_opts_t opts;
+    utility_psychic_report_t rep;
+    int rc;
 
+    (void)arch;
     if (!sysroot || sysroot[0] == '\0') {
         return UTILITY_ERROR_NULL_POINTER;
     }
 
-    norm = utility_tri_pkg_norm_arch(arch);
-    if (strcmp(norm, "amd64") == 0) {
-        ld_dir  = "lib64";
-        ld_name = "ld-linux-x86-64.so.2";
-        triplet = "x86_64-linux-gnu";
-    } else if (strcmp(norm, "arm64") == 0) {
-        ld_dir  = "lib";
-        ld_name = "ld-linux-aarch64.so.1";
-        triplet = "aarch64-linux-gnu";
-    } else if (strcmp(norm, "riscv64") == 0) {
-        ld_dir  = "lib";
-        ld_name = "ld-linux-riscv64-lp64d.so.1";
-        triplet = "riscv64-linux-gnu";
-    } else if (strcmp(norm, "i386") == 0) {
-        ld_dir  = "lib";
-        ld_name = "ld-linux.so.2";
-        triplet = "i386-linux-gnu";
-    } else if (strcmp(norm, "armhf") == 0) {
-        ld_dir  = "lib";
-        ld_name = "ld-linux-armhf.so.3";
-        triplet = "arm-linux-gnueabihf";
-    } else {
-        return UTILITY_SUCCESS;
+    utility_psychic_opts_init(&opts);
+    opts.root_dir  = sysroot;
+    opts.distro_id = UTILITY_PSYCHIC_DISTRO_AUTO;
+    opts.flags     = UTILITY_PSYCHIC_FLAG_FIX | UTILITY_PSYCHIC_FLAG_QUIET;
+
+    if (strcmp(sysroot, "/") == 0) {
+        const char *env_live = getenv(UTILITY_LIVE_ROOT_ENV_VAR);
+        if (!env_live || strcmp(env_live, "1") != 0) {
+            return UTILITY_ERR_LIVE_ROOT_BLOCKED;
+        }
+        opts.flags |= UTILITY_PSYCHIC_FLAG_ALLOW_LIVE;
     }
 
-    if (tri_join2(dir_buf, sizeof(dir_buf), sysroot, ld_dir) != 0 ||
-        tri_join2(ld_link_path, sizeof(ld_link_path), dir_buf, ld_name) != 0) {
-        return UTILITY_ERROR_BUFFER_OVERFLOW;
+    rc = utility_psychic_repair(&opts, &rep);
+    if (rc == 2) {
+        return UTILITY_ERROR;
     }
-
-    /* If canonical loader already exists and stat() resolves cleanly, nothing to repair */
-    if (stat(ld_link_path, &st) == 0) {
-        return UTILITY_SUCCESS;
-    }
-
-    /* Check <sysroot>/lib/<triplet>/<ld_name> then <sysroot>/usr/lib/<triplet>/<ld_name> */
-    {
-        char sub1[UTILITY_CFG_PATH_MAX];
-        char sub2[UTILITY_CFG_PATH_MAX];
-        if (tri_join2(sub1, sizeof(sub1), "lib", triplet) != 0 ||
-            tri_join2(sub2, sizeof(sub2), sub1, ld_name) != 0 ||
-            tri_join2(cand1, sizeof(cand1), sysroot, sub2) != 0) {
-            return UTILITY_ERROR_BUFFER_OVERFLOW;
-        }
-        if (tri_join2(sub1, sizeof(sub1), "usr/lib", triplet) != 0 ||
-            tri_join2(sub2, sizeof(sub2), sub1, ld_name) != 0 ||
-            tri_join2(cand2, sizeof(cand2), sysroot, sub2) != 0) {
-            return UTILITY_ERROR_BUFFER_OVERFLOW;
-        }
-    }
-
-    rel_target[0] = '\0';
-    if (stat(cand1, &st) == 0) {
-        if (strcmp(ld_dir, "lib64") == 0) {
-            char tmp_rel[UTILITY_CFG_PATH_MAX];
-            if (tri_join2(tmp_rel, sizeof(tmp_rel), "../lib", triplet) == 0) {
-                (void)tri_join2(rel_target, sizeof(rel_target), tmp_rel, ld_name);
-            }
-        } else {
-            (void)tri_join2(rel_target, sizeof(rel_target), triplet, ld_name);
-        }
-    } else if (stat(cand2, &st) == 0) {
-        char tmp_rel[UTILITY_CFG_PATH_MAX];
-        if (tri_join2(tmp_rel, sizeof(tmp_rel), "../usr/lib", triplet) == 0) {
-            (void)tri_join2(rel_target, sizeof(rel_target), tmp_rel, ld_name);
-        }
-    }
-
-    if (rel_target[0] != '\0') {
-        if (utility_tri_pkg_mkdir_p(dir_buf, 0755) != UTILITY_SUCCESS) {
-            return UTILITY_ERROR;
-        }
-        if (lstat(ld_link_path, &lst) == 0) {
-            (void)unlink(ld_link_path);
-        }
-        if (symlink(rel_target, ld_link_path) != 0) {
-            return UTILITY_ERROR;
-        }
-    }
-
     return UTILITY_SUCCESS;
 }
 
@@ -782,16 +713,31 @@ utility_error_t utility_tri_pkg_reconcile_fhs_ld(
  * Binary-Neutral LE Stores: pkginfo.bin, installed_pkg.bin & mmap autocomplete
  * ========================================================================== */
 
+static int tri_ucmp_n(const char *a, const char *b, size_t max_len) {
+    size_t i;
+    for (i = 0U; i < max_len; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca != cb) {
+            return (ca < cb) ? -1 : 1;
+        }
+        if (ca == 0U) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
 static int pkg_record_cmp(const void *a, const void *b) {
     const utility_pkg_record_t *ra = (const utility_pkg_record_t *)a;
     const utility_pkg_record_t *rb = (const utility_pkg_record_t *)b;
-    return strcmp(ra->name, rb->name);
+    return tri_ucmp_n(ra->name, rb->name, UTILITY_PKG_NAME_MAX);
 }
 
 static int installed_record_cmp(const void *a, const void *b) {
     const utility_installed_record_t *ra = (const utility_installed_record_t *)a;
     const utility_installed_record_t *rb = (const utility_installed_record_t *)b;
-    return strcmp(ra->name, rb->name);
+    return tri_ucmp_n(ra->name, rb->name, UTILITY_PKG_NAME_MAX);
 }
 
 static utility_error_t write_autocomplete_file_from_names(
@@ -949,6 +895,156 @@ utility_error_t utility_tri_pkg_write_binary_stores(
     }
     rc = write_autocomplete_file_from_names(paths->autocomplete_bin, name_ptrs, count);
     free((void *)name_ptrs);
+    return rc;
+}
+
+typedef struct {
+    const utility_pkg_record_t   *rec;
+    const utility_pkgdep_input_t *dep;
+} tri_store_ref_t;
+
+static int tri_store_ref_cmp(const void *a, const void *b) {
+    const tri_store_ref_t *ra = (const tri_store_ref_t *)a;
+    const tri_store_ref_t *rb = (const tri_store_ref_t *)b;
+    return tri_ucmp_n(ra->rec->name, rb->rec->name, UTILITY_PKG_NAME_MAX);
+}
+
+static int tri_arch_priority(const char *rec_arch, const char *norm_target) {
+    const char *norm_rec;
+    if (!rec_arch || rec_arch[0] == '\0') {
+        return 1;
+    }
+    norm_rec = utility_tri_pkg_norm_arch(rec_arch);
+    if (norm_target && norm_target[0] != '\0' && strcmp(norm_rec, norm_target) == 0) {
+        return 3;
+    }
+    if (strcmp(norm_rec, "all") == 0 ||
+        strcmp(rec_arch, "noarch") == 0 ||
+        strcmp(rec_arch, "any") == 0 ||
+        strcmp(rec_arch, "all") == 0) {
+        return 2;
+    }
+    return 1;
+}
+
+utility_error_t utility_tri_pkg_write_binary_stores_ex(
+    const utility_repo_paths_t *paths,
+    utility_distro_id_t distro,
+    const char *target_arch,
+    utility_pkg_record_t *records,
+    utility_pkgdep_input_t *dep_inputs,
+    size_t count,
+    uint32_t *out_unique_count
+) {
+    tri_store_ref_t *refs = NULL;
+    utility_pkg_record_t *uniq_recs = NULL;
+    utility_pkgdep_input_t *uniq_deps = NULL;
+    size_t uniq = 0U;
+    size_t i;
+    const char *norm_target;
+    utility_error_t rc;
+
+    if (out_unique_count) {
+        *out_unique_count = 0U;
+    }
+    if (!paths) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    if (count > 0U && !records) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+
+    norm_target = (target_arch && target_arch[0] != '\0')
+                      ? utility_tri_pkg_norm_arch(target_arch)
+                      : "";
+
+    if (count > 0U) {
+        refs = (tri_store_ref_t *)malloc(count * sizeof(tri_store_ref_t));
+        if (!refs) {
+            return UTILITY_ERROR_MEMORY_ALLOCATION;
+        }
+        for (i = 0U; i < count; i++) {
+            refs[i].rec = &records[i];
+            refs[i].dep = dep_inputs ? &dep_inputs[i] : NULL;
+        }
+        if (count > 1U) {
+            qsort(refs, count, sizeof(tri_store_ref_t), tri_store_ref_cmp);
+        }
+
+        uniq_recs = (utility_pkg_record_t *)malloc(count * sizeof(utility_pkg_record_t));
+        if (!uniq_recs) {
+            free(refs);
+            return UTILITY_ERROR_MEMORY_ALLOCATION;
+        }
+        if (dep_inputs) {
+            uniq_deps = (utility_pkgdep_input_t *)malloc(count * sizeof(utility_pkgdep_input_t));
+            if (!uniq_deps) {
+                free(uniq_recs);
+                free(refs);
+                return UTILITY_ERROR_MEMORY_ALLOCATION;
+            }
+        }
+
+        i = 0U;
+        while (i < count) {
+            size_t j = i + 1U;
+            size_t best = i;
+            int best_arch_score;
+
+            if (refs[i].rec->name[0] == '\0') {
+                i++;
+                continue;
+            }
+            best_arch_score = tri_arch_priority(refs[i].rec->arch, norm_target);
+
+            while (j < count &&
+                   tri_ucmp_n(refs[i].rec->name, refs[j].rec->name, UTILITY_PKG_NAME_MAX) == 0) {
+                int cand_arch_score = tri_arch_priority(refs[j].rec->arch, norm_target);
+                if (cand_arch_score > best_arch_score) {
+                    best = j;
+                    best_arch_score = cand_arch_score;
+                } else if (cand_arch_score == best_arch_score) {
+                    int vcmp = 0;
+                    if (utility_tri_vercmp_ex(distro, refs[j].rec->version,
+                                              refs[best].rec->version, &vcmp) == UTILITY_SUCCESS &&
+                        vcmp > 0) {
+                        best = j;
+                    }
+                }
+                j++;
+            }
+
+            uniq_recs[uniq] = *refs[best].rec;
+            if (uniq_deps) {
+                if (refs[best].dep) {
+                    uniq_deps[uniq] = *refs[best].dep;
+                } else {
+                    memset(&uniq_deps[uniq], 0, sizeof(uniq_deps[uniq]));
+                }
+                uniq_deps[uniq].name = uniq_recs[uniq].name;
+            }
+            uniq++;
+            i = j;
+        }
+        free(refs);
+    }
+
+    rc = utility_tri_pkg_write_binary_stores(paths, uniq_recs, uniq);
+    if (rc == UTILITY_SUCCESS && dep_inputs && paths->pkgdeps_bin[0] != '\0') {
+        rc = utility_pkgdeps_write_atomic(
+            paths->pkgdeps_bin,
+            (uint32_t)distro,
+            (uint32_t)uniq,
+            uniq_deps,
+            uniq
+        );
+    }
+
+    if (rc == UTILITY_SUCCESS && out_unique_count) {
+        *out_unique_count = (uint32_t)uniq;
+    }
+    free(uniq_deps);
+    free(uniq_recs);
     return rc;
 }
 
@@ -1314,7 +1410,7 @@ utility_error_t utility_pkginfo_lookup(
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2U;
         const unsigned char *rec_ptr = base + TRI_BIN_HDR_SIZE + (size_t)mid * TRI_PKGINFO_REC_SIZE;
-        int cmp = strncmp((const char *)rec_ptr, pkg_name, UTILITY_PKG_NAME_MAX);
+        int cmp = tri_ucmp_n((const char *)rec_ptr, pkg_name, UTILITY_PKG_NAME_MAX);
         if (cmp == 0) {
             ut_decode_pkg_record(rec_ptr, out_record);
             munmap(mapped, (size_t)st.st_size);
@@ -1573,20 +1669,42 @@ utility_error_t utility_autocomplete_prefix(
  * Uniform Tri-Distro Dispatchers
  * ========================================================================== */
 
+utility_error_t utility_tri_vercmp_ex(
+    utility_distro_id_t distro,
+    const char *v1,
+    const char *v2,
+    int *out_cmp
+) {
+    if (!v1 || !v2 || !out_cmp) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    *out_cmp = 0;
+
+    switch (distro) {
+        case UTILITY_DISTRO_DEBIAN:
+            return utility_tri_pkg_deb_vercmp_ex(v1, v2, out_cmp);
+        case UTILITY_DISTRO_FEDORA:
+            return utility_tri_pkg_rpm_vercmp_ex(v1, v2, out_cmp);
+        case UTILITY_DISTRO_ARCH:
+            return utility_tri_pkg_alpm_vercmp_ex(v1, v2, out_cmp);
+        default:
+            return UTILITY_ERROR_INVALID_INPUT;
+    }
+}
+
 int utility_tri_vercmp(
     utility_distro_id_t distro,
     const char *v1,
     const char *v2
 ) {
-    switch (distro) {
-        case UTILITY_DISTRO_FEDORA:
-            return utility_tri_pkg_rpm_vercmp(v1, v2);
-        case UTILITY_DISTRO_ARCH:
-            return utility_tri_pkg_alpm_vercmp(v1, v2);
-        case UTILITY_DISTRO_DEBIAN:
-        default:
-            return utility_tri_pkg_deb_vercmp(v1, v2);
+    int cmp = 0;
+    if (!v1 && !v2) return 0;
+    if (!v1) return -1;
+    if (!v2) return 1;
+    if (utility_tri_vercmp_ex(distro, v1, v2, &cmp) != UTILITY_SUCCESS) {
+        return 0;
     }
+    return cmp;
 }
 
 const utility_tri_repo_ops_t *utility_tri_pkg_get_ops(utility_distro_id_t distro) {
@@ -1657,11 +1775,21 @@ utility_error_t utility_tri_pkg_remove_primitive(
 /* --- Preserved Public API --- */
 
 utility_pkg_format_t utility_tri_pkg_probe(const char *filepath) {
+    size_t flen;
     if (!filepath) return UTILITY_PKG_FORMAT_UNKNOWN;
+    flen = strlen(filepath);
 
-    if (strstr(filepath, ".deb")) return UTILITY_PKG_FORMAT_DEB;
-    if (strstr(filepath, ".pkg.tar.zst") || strstr(filepath, ".pkg.tar.xz")) return UTILITY_PKG_FORMAT_ALPM;
-    if (strstr(filepath, ".rpm")) return UTILITY_PKG_FORMAT_RPM;
+    if (tri_has_suffix(filepath, flen, ".deb")) {
+        return UTILITY_PKG_FORMAT_DEB;
+    }
+    if (tri_has_suffix(filepath, flen, ".pkg.tar.zst") ||
+        tri_has_suffix(filepath, flen, ".pkg.tar.xz")  ||
+        tri_has_suffix(filepath, flen, ".pkg.tar.gz")) {
+        return UTILITY_PKG_FORMAT_ALPM;
+    }
+    if (tri_has_suffix(filepath, flen, ".rpm")) {
+        return UTILITY_PKG_FORMAT_RPM;
+    }
 
     return UTILITY_PKG_FORMAT_UNKNOWN;
 }
@@ -1698,7 +1826,7 @@ int utility_tri_pkg_vercmp(const char *v1, const char *v2, utility_pkg_format_t 
         case UTILITY_PKG_FORMAT_DEB:  return utility_tri_pkg_deb_vercmp(v1, v2);
         case UTILITY_PKG_FORMAT_ALPM: return utility_tri_pkg_alpm_vercmp(v1, v2);
         case UTILITY_PKG_FORMAT_RPM:  return utility_tri_pkg_rpm_vercmp(v1, v2);
-        default: return utility_tri_pkg_deb_vercmp(v1, v2);
+        default: return 0;
     }
 }
 
@@ -1767,22 +1895,34 @@ static const char *const g_tri_target_specs[] = {
 };
 
 static const char *const g_tri_top_tokens[] = {
-    "deb-pkg", "rpm-pkg", "arch-pkg", "deb", "rpm", "arch",
+    "doctor", "deb-pkg", "rpm-pkg", "arch-pkg", "deb", "rpm", "arch",
     "ar", "tar", "gzip", "xz", "zstd",
     "mkdir", "rm", "cp", "ln", "chmod", "chown", "touch",
     "md5sum", "sha256sum", "readlink",
+    "diff", "patch", "grep", "egrep", "fgrep", "expr",
     "--config=", "--root=", "--sysroot=", "--target=", "--allow-live-root",
     "--completion-script", "--help",
     NULL
 };
 
 static const char *const g_tri_pkg_flags[] = {
+    "doctor",
     "--sync", "--update", "--install", "--uninstall", "--remove",
+    "--resolve-tree", "--depends",
     "--search", "--info", "--show", "--download", "--extract", "--status",
     "sync", "update", "install", "uninstall", "remove",
+    "resolve-tree", "depends",
     "search", "info", "show", "download", "extract", "status",
-    "--target=", "--root=", "--sysroot=",
+    "--no-deps", "--with-deps", "--full-deps", "--strict-deps", "--max-depth=",
+    "--dry-run", "--target=", "--root=", "--sysroot=",
     "--config=", "--mirror=", "--allow-live-root", "--help",
+    NULL
+};
+
+static const char *const g_doctor_flags[] = {
+    "--root=", "--sysroot=", "--distro=", "--fix", "--merge-split",
+    "--check-elf", "--check-db", "--strict", "--quiet",
+    "--allow-live-root", "--help",
     NULL
 };
 
@@ -2126,7 +2266,7 @@ utility_error_t utility_tri_pkg_complete_line_cb(
     memcpy(line_copy, comp_line, cut_len);
     line_copy[cut_len] = '\0';
 
-    if (cut_len > 0 && isspace((unsigned char)line_copy[cut_len - 1U])) {
+    if (cut_len > 0 && tri_is_space((unsigned char)line_copy[cut_len - 1U])) {
         ends_with_space = 1;
     }
 
@@ -2134,10 +2274,10 @@ utility_error_t utility_tri_pkg_complete_line_cb(
     {
         char *p = line_copy;
         while (*p != '\0' && tok_count < 63U) {
-            while (*p != '\0' && isspace((unsigned char)*p)) p++;
+            while (*p != '\0' && tri_is_space((unsigned char)*p)) p++;
             if (*p == '\0') break;
             tokens[tok_count++] = p;
-            while (*p != '\0' && !isspace((unsigned char)*p)) p++;
+            while (*p != '\0' && !tri_is_space((unsigned char)*p)) p++;
             if (*p != '\0') {
                 *p++ = '\0';
             }
@@ -2209,16 +2349,16 @@ utility_error_t utility_tri_pkg_complete_line_cb(
         } else if (strcmp(t, "--config") == 0 && i + 1U < tok_count) {
             (void)utility_tri_cfg_load_file(&eff_cfg, tokens[++i]);
         } else if (strncmp(t, "--root=", 7) == 0 && t[7] != '\0') {
-            (void)utility_tri_cfg_set_kv(&eff_cfg, "target_root", t + 7, NULL);
+            (void)utility_tri_cfg_set_cli_root(&eff_cfg, t + 7);
             has_explicit_root = 1;
         } else if (strcmp(t, "--root") == 0 && i + 1U < tok_count) {
-            (void)utility_tri_cfg_set_kv(&eff_cfg, "target_root", tokens[++i], NULL);
+            (void)utility_tri_cfg_set_cli_root(&eff_cfg, tokens[++i]);
             has_explicit_root = 1;
         } else if (strncmp(t, "--sysroot=", 10) == 0 && t[10] != '\0') {
-            (void)utility_tri_cfg_set_kv(&eff_cfg, "target_root", t + 10, NULL);
+            (void)utility_tri_cfg_set_cli_root(&eff_cfg, t + 10);
             has_explicit_root = 1;
         } else if (strcmp(t, "--sysroot") == 0 && i + 1U < tok_count) {
-            (void)utility_tri_cfg_set_kv(&eff_cfg, "target_root", tokens[++i], NULL);
+            (void)utility_tri_cfg_set_cli_root(&eff_cfg, tokens[++i]);
             has_explicit_root = 1;
         } else if (strncmp(t, "--target=", 9) == 0 && t[9] != '\0') {
             (void)utility_tri_cfg_set_target_spec(&eff_cfg, t + 9, has_explicit_root ? 0 : 1);
@@ -2233,6 +2373,8 @@ utility_error_t utility_tri_pkg_complete_line_cb(
         } else if (strcmp(t, "arch-pkg") == 0) {
             active_distro = UTILITY_DISTRO_ARCH;
             has_distro_tok = 1;
+        } else if (strcmp(t, "doctor") == 0) {
+            action_kind = 3;
         } else if (strcmp(t, "--uninstall") == 0 || strcmp(t, "uninstall") == 0 ||
                    strcmp(t, "--remove") == 0 || strcmp(t, "remove") == 0 ||
                    strcmp(t, "--purge") == 0 || strcmp(t, "purge") == 0 ||
@@ -2242,13 +2384,14 @@ utility_error_t utility_tri_pkg_complete_line_cb(
         } else if (strcmp(t, "--install") == 0 || strcmp(t, "install") == 0 ||
                    strcmp(t, "-i") == 0 || strcmp(t, "search") == 0 ||
                    strcmp(t, "--search") == 0 ||
+                   strcmp(t, "resolve-tree") == 0 || strcmp(t, "--resolve-tree") == 0 ||
                    strcmp(t, "info") == 0 || strcmp(t, "--info") == 0 ||
                    strcmp(t, "show") == 0 || strcmp(t, "--show") == 0 ||
                    strcmp(t, "download") == 0 || strcmp(t, "--download") == 0 ||
                    strcmp(t, "download-only") == 0 ||
                    strcmp(t, "download-depends") == 0 ||
                    strcmp(t, "download-build-depends") == 0 ||
-                   strcmp(t, "depends") == 0 ||
+                   strcmp(t, "depends") == 0 || strcmp(t, "--depends") == 0 ||
                    strcmp(t, "build-depends") == 0 ||
                    strcmp(t, "cross-depends") == 0 ||
                    strcmp(t, "upgrade") == 0) {
@@ -2350,7 +2493,7 @@ utility_error_t utility_tri_pkg_complete_line_cb(
     }
 
     /* 5. Package-name mmap autocomplete dropdown (repo vs installed store) */
-    if (eff_mode != UTILITY_COMPLETE_MODE_CRACKPKG && action_kind != 0 && cur_word[0] != '-') {
+    if (eff_mode != UTILITY_COMPLETE_MODE_CRACKPKG && (action_kind == 1 || action_kind == 2) && cur_word[0] != '-') {
         const char *ac_file;
         rc = utility_tri_cfg_resolve_paths(&eff_cfg, active_distro, &paths);
         if (rc != UTILITY_SUCCESS) {
@@ -2362,7 +2505,10 @@ utility_error_t utility_tri_pkg_complete_line_cb(
     }
 
     /* 6. Command / distro / flag dropdown suggestions */
-    if (eff_mode == UTILITY_COMPLETE_MODE_DVF) {
+    if (action_kind == 3) {
+        ectx.allow_dash_options = 1;
+        tri_emit_static_matches(&ectx, g_doctor_flags, cur_word);
+    } else if (eff_mode == UTILITY_COMPLETE_MODE_DVF) {
         tri_emit_static_matches(&ectx, g_dvf_subcmds, cur_word);
     } else if (eff_mode == UTILITY_COMPLETE_MODE_RUNEPKG) {
         tri_emit_static_matches(&ectx, g_runepkg_subcmds, cur_word);
@@ -2419,7 +2565,7 @@ static void tri_sanitize_shell_ident(const char *raw, char *out, size_t out_sz) 
     }
     for (i = 0; raw[i] != '\0' && j + 1U < out_sz; i++) {
         unsigned char c = (unsigned char)raw[i];
-        if (isalnum(c)) {
+        if (tri_is_alnum(c)) {
             out[j++] = (char)c;
         } else {
             out[j++] = '_';
@@ -2494,3 +2640,78 @@ void utility_tri_pkg_print_completion_script(const char *tool_name, FILE *out) {
     fprintf(out, "complete -o default -F _%s_complete %s\n", fn_suffix, t);
 }
 
+utility_error_t utility_tri_pkg_dep_satisfies(
+    utility_distro_id_t distro,
+    const char *installed_ver,
+    const char *op,
+    const char *req_ver,
+    int *out_satisfied
+) {
+    utility_error_t rc;
+    int cmp = 0;
+    const char *lhs = installed_ver;
+    char trimmed_lhs[UTILITY_PKG_VER_MAX_INPUT + 1U];
+
+    if (!installed_ver || !op || !req_ver || !out_satisfied) {
+        return UTILITY_ERROR_NULL_POINTER;
+    }
+    *out_satisfied = 0;
+
+    if (distro != UTILITY_DISTRO_DEBIAN &&
+        distro != UTILITY_DISTRO_FEDORA &&
+        distro != UTILITY_DISTRO_ARCH) {
+        return UTILITY_ERROR_INVALID_INPUT;
+    }
+
+    /*
+     * Per rpm-version(7), strict EVR comparison treats "1.0-3" > "1.0", while
+     * RPM dependency matching treats a requirement omitting "-release" as
+     * matching any release of that epoch:version. Keep strict EVR intact in
+     * utility_tri_vercmp_ex() and apply release-omission relaxation only here.
+     */
+    if (distro == UTILITY_DISTRO_FEDORA && strchr(req_ver, '-') == NULL) {
+        size_t full_len = 0U;
+        const char *dash = NULL;
+        while (full_len <= UTILITY_PKG_VER_MAX_INPUT && installed_ver[full_len] != '\0') {
+            full_len++;
+        }
+        if (full_len > UTILITY_PKG_VER_MAX_INPUT) {
+            return UTILITY_ERROR_SIZE_LIMIT;
+        }
+        dash = strrchr(installed_ver, '-');
+        if (dash != NULL) {
+            size_t prefix_len = (size_t)(dash - installed_ver);
+            memcpy(trimmed_lhs, installed_ver, prefix_len);
+            trimmed_lhs[prefix_len] = '\0';
+            lhs = trimmed_lhs;
+        }
+    }
+
+    rc = utility_tri_vercmp_ex(distro, lhs, req_ver, &cmp);
+    if (rc != UTILITY_SUCCESS) {
+        return rc;
+    }
+
+    if (strcmp(op, "=") == 0 || strcmp(op, "==") == 0) {
+        *out_satisfied = (cmp == 0) ? 1 : 0;
+        return UTILITY_SUCCESS;
+    }
+    if (strcmp(op, "<<") == 0 || strcmp(op, "<") == 0) {
+        *out_satisfied = (cmp < 0) ? 1 : 0;
+        return UTILITY_SUCCESS;
+    }
+    if (strcmp(op, "<=") == 0) {
+        *out_satisfied = (cmp <= 0) ? 1 : 0;
+        return UTILITY_SUCCESS;
+    }
+    if (strcmp(op, ">>") == 0 || strcmp(op, ">") == 0) {
+        *out_satisfied = (cmp > 0) ? 1 : 0;
+        return UTILITY_SUCCESS;
+    }
+    if (strcmp(op, ">=") == 0) {
+        *out_satisfied = (cmp >= 0) ? 1 : 0;
+        return UTILITY_SUCCESS;
+    }
+
+    return UTILITY_ERROR_INVALID_INPUT;
+}
