@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 /******************************************************************************
-- Filename:    utility_cmd.c
+- Filename:    utility_command.c
 - Author:      <michkochris@gmail.com>
 - Date:        2026-12-30
 - Description: Single-source pure ANSI C89 Layer 0 CLI Commands:
@@ -23,7 +23,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include "utility_cmd.h"
+#include "utility_command.h"
 #include "utility_portable.h"
 #include "utility_defensive.h"
 #include "utility_security.h"
@@ -31,7 +31,7 @@
 #include "utility_arena.h"
 #include "utility_diff.h"
 #include "utility_regex.h"
-#include "utility_expr.h"
+#include "utility_expression.h"
 #include "utility_tri_pkg.h"
 
 #ifndef O_NOFOLLOW

@@ -1,5 +1,5 @@
 /******************************************************************************
-- Filename:    utility_net.h
+- Filename:    utility_network.h
 - Author:      <michkochris@gmail.com>
 - Date:        2026-12-19
 - Description: Layer 0 pure ANSI C89 multithreaded POSIX socket floor with

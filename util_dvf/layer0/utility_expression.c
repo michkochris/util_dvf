@@ -1,5 +1,5 @@
 /******************************************************************************
-- Filename:    utility_expr.c
+- Filename:    utility_expression.c
 - Author:      <michkochris@gmail.com>
 - Date:        2026-12-29
 - Description: Layer 0 Gen 2 Zero-Heap Pratt Integer Expression Parser and
@@ -8,7 +8,7 @@
 - LICENSE:     GPLv3
  ******************************************************************************/
 
-#include "utility_expr.h"
+#include "utility_expression.h"
 #include "utility_lexer.h"
 
 /* Compile-time ABI sanity check (portable minimum + exact 64-bit field sizes) */

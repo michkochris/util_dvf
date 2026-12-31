@@ -1,5 +1,5 @@
 /******************************************************************************
-- Filename:    utility_cmd.h
+- Filename:    utility_command.h
 - Author:      <michkochris@gmail.com>
 - Date:        2026-12-30
 - Description: Single-source pure ANSI C89 Layer 0 CLI Command Entrypoints

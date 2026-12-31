@@ -1,5 +1,5 @@
 /******************************************************************************
-- Filename:    utility_h2.h
+- Filename:    utility_http_2.h
 - Author:      <michkochris@gmail.com>
 - Date:        2026-12-20
 - Description: Layer 0 pure ANSI C89 clean-room HTTP/2 (RFC 9113) binary framing,
@@ -14,7 +14,7 @@
 #include "utility_portable.h"
 #include "utility_defensive.h"
 #include "utility_http_fsm.h"
-#include "utility_net.h"
+#include "utility_network.h"
 
 #ifdef __cplusplus
 extern "C" {

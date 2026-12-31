@@ -1,5 +1,5 @@
 /******************************************************************************
-- Filename:    utility_net.c
+- Filename:    utility_network.c
 - Author:      <michkochris@gmail.com>
 - Date:        2026-12-20
 - Description: Layer 0 pure ANSI C89 multithreaded POSIX socket floor with
@@ -10,9 +10,9 @@
 - LICENSE:     GPLv3
  ******************************************************************************/
 
-#include "utility_net.h"
-#include "utility_h2.h"
-#include "utility_h3.h"
+#include "utility_network.h"
+#include "utility_http_2.h"
+#include "utility_http_3.h"
 
 #include <sys/socket.h>
 #include <netdb.h>

@@ -1,5 +1,5 @@
 /******************************************************************************
-- Filename:    utility_h3.h
+- Filename:    utility_http_3.h
 - Author:      <michkochris@gmail.com>
 - Date:        2026-12-20
 - Description: Layer 0 pure ANSI C89 clean-room QUIC (RFC 9000), HTTP/3
@@ -15,7 +15,7 @@
 #include "utility_portable.h"
 #include "utility_defensive.h"
 #include "utility_http_fsm.h"
-#include "utility_h2.h"
+#include "utility_http_2.h"
 
 #ifdef __cplusplus
 extern "C" {

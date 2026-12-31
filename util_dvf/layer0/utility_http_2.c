@@ -1,5 +1,5 @@
 /******************************************************************************
-- Filename:    utility_h2.c
+- Filename:    utility_http_2.c
 - Author:      <michkochris@gmail.com>
 - Date:        2026-12-20
 - Description: Layer 0 pure ANSI C89 clean-room HTTP/2 (RFC 9113) engine,
@@ -9,7 +9,7 @@
 - LICENSE:     GPLv3
  ******************************************************************************/
 
-#include "utility_h2.h"
+#include "utility_http_2.h"
 
 #include <sys/socket.h>
 #include <poll.h>

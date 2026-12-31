@@ -1,5 +1,5 @@
 /******************************************************************************
-- Filename:    utility_exec.c
+- Filename:    utility_execute.c
 - Author:      <michkochris@gmail.com>
 - Date:        2026-12-19
 - Description: Isolated host-shell subprocess execution helpers for upper layers

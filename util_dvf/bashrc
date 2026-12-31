@@ -1,0 +1,22 @@
+# ==============================================================================
+# util_dvf — Shell PATH & Binary Autocomplete Helper
+# ==============================================================================
+# Usage (current shell):   source ./bashrc
+# Usage (permanent):       echo "source $(pwd)/bashrc" >> ~/.bashrc
+# ==============================================================================
+
+_util_dvf_repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+_util_dvf_bin_dir="${_util_dvf_repo_dir}/_install/bin"
+
+if [ -d "${_util_dvf_bin_dir}" ]; then
+    case ":${PATH}:" in
+        *":${_util_dvf_bin_dir}:"*) ;;
+        *) export PATH="${_util_dvf_bin_dir}:${PATH}" ;;
+    esac
+fi
+
+if command -v util_dvf >/dev/null 2>&1; then
+    eval "$(util_dvf --completion-script 2>/dev/null)"
+fi
+
+unset _util_dvf_repo_dir _util_dvf_bin_dir

@@ -1,5 +1,5 @@
 /******************************************************************************
-- Filename:    utility_h3.c
+- Filename:    utility_http_3.c
 - Author:      <michkochris@gmail.com>
 - Date:        2026-12-20
 - Description: Layer 0 pure ANSI C89 clean-room QUIC (RFC 9000) 62-bit VLQ &
@@ -9,7 +9,7 @@
 - LICENSE:     GPLv3
  ******************************************************************************/
 
-#include "utility_h3.h"
+#include "utility_http_3.h"
 
 #include <sys/socket.h>
 #include <netdb.h>
